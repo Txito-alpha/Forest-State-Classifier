@@ -26,6 +26,7 @@ __all__ = [
     "classify_array",
     "suggest_labels",
     "prepare_signature",
+    "PreparedSignature",
 ]
 
 # 共分散行列が特異になったときに対角へ加えるリッジ係数の初期値。
@@ -270,8 +271,90 @@ def cluster(
 # ---------------------------------------------------------------------------
 # 最尤法分類（i.maxlik 相当）
 # ---------------------------------------------------------------------------
-def prepare_signature(sig: Signature):
-    """クラスごとに Cholesky 分解と log|Σ| を前計算する。
+# 1 回に評価する画素数。(n, k) の尤度配列がこの大きさで頭打ちになる。
+# 512 行 x 10980 列（約 560 万画素）を一度に扱うと 50 クラスで 1GB を超え、
+# メモリの確保と転送だけで遅くなる。26 万画素なら 50 クラスでも約 50MB。
+CHUNK_PIXELS = 262144
+
+
+class PreparedSignature:
+    """最尤法分類の前計算結果。
+
+    対数尤度は画素 x の二次式なので、
+
+        -0.5 * (x-μ)ᵀ Σ⁻¹ (x-μ) - 0.5 * (log|Σ| + d log 2π)
+        = Σ_{a<=b} w_ab x_a x_b + Σ_a v_a x_a + c
+
+    と展開できる。全クラスの係数を 1 本の行列 W にまとめておけば、
+    クラス数ぶんのループと一時配列が消え、[二次項, 一次項, 1] @ W の
+    行列積 1 回（BLAS がマルチスレッドで動く）で全クラスの尤度が出る。
+
+    展開すると反射率(〜1e4)の二乗が出て桁落ちするので、シグネチャから
+    求めた中心・尺度で標準化した空間で係数を作る。
+
+    旧版との互換のため、`linvs, logdets = prepared` とアンパックもできる。
+    """
+
+    def __init__(self, sig: Signature, dtype=np.float64):
+        nb = sig.n_bands
+        self.n_bands = nb
+        self.n_classes = sig.n_classes
+        self.dtype = np.dtype(dtype)
+        self.linvs, self.logdets = _cholesky_factors(sig)
+
+        # 標準化の中心と尺度（標本数で重み付けした全体平均と全体分散）
+        w = np.maximum(sig.counts.astype(np.float64), 0)
+        if w.sum() <= 0:
+            w = np.ones(sig.n_classes)
+        w = w / w.sum()
+        center = (w[:, None] * sig.means).sum(axis=0)
+        within = (w[:, None] * np.diagonal(sig.covs, axis1=1, axis2=2)).sum(axis=0)
+        between = (w[:, None] * (sig.means - center) ** 2).sum(axis=0)
+        scale = np.sqrt(np.maximum(within + between, 0))
+        scale[~(scale > 0)] = 1.0
+        self.center = center
+        self.scale = scale
+
+        self.iu = np.triu_indices(nb)
+        const = nb * math.log(2.0 * math.pi)
+        cols = []
+        for i in range(sig.n_classes):
+            # 標準化空間 z = (x - center) / scale での L⁻¹ と精度行列
+            linv = self.linvs[i] * scale[None, :]
+            prec = linv.T @ linv
+            mu = (sig.means[i] - center) / scale
+            lin = prec @ mu
+            # 非対角は x_a x_b と x_b x_a の 2 項ぶん
+            quad = prec * 2.0
+            np.fill_diagonal(quad, np.diag(prec))
+            cols.append(np.concatenate([
+                -0.5 * quad[self.iu],
+                lin,
+                [-0.5 * (const + self.logdets[i] + float(mu @ lin))],
+            ]))
+        self.weights = np.array(cols, dtype=np.float64).T.astype(self.dtype)
+
+    def __iter__(self):
+        # linvs, logdets = prepare_signature(sig) の旧来の書き方を壊さない
+        return iter((self.linvs, self.logdets))
+
+    def features(self, x: np.ndarray) -> np.ndarray:
+        """(n, nbands) → (n, 二次項 + 一次項 + 1) の特徴量。"""
+        z = ((np.asarray(x, dtype=np.float64) - self.center)
+             / self.scale).astype(self.dtype)
+        out = np.empty((z.shape[0], self.weights.shape[0]), dtype=self.dtype)
+        nq = len(self.iu[0])
+        np.multiply(z[:, self.iu[0]], z[:, self.iu[1]], out=out[:, :nq])
+        out[:, nq:nq + self.n_bands] = z
+        out[:, -1] = 1.0
+        return out
+
+    def log_likelihood(self, x: np.ndarray) -> np.ndarray:
+        return self.features(x) @ self.weights
+
+
+def _cholesky_factors(sig: Signature):
+    """クラスごとに Cholesky 分解の逆行列と log|Σ| を求める。
 
     NDVI を含む5バンド構成では共分散がほぼ特異になるため、
     分解できるまでリッジを強めながら再試行する。
@@ -297,27 +380,55 @@ def prepare_signature(sig: Signature):
     return linvs, logdets
 
 
+def prepare_signature(sig: Signature, dtype=np.float64) -> PreparedSignature:
+    """最尤法分類の前計算を行う。
+
+    既定の float64 は旧版（クラスごとのループ）と同じ分類結果になる。
+    dtype=np.float32 にするとさらに 2 倍近く速いが、上位 2 クラスの尤度が
+    ほぼ同点の画素（1 万画素に 1 個程度）でクラスが入れ替わることがある。
+    """
+    return PreparedSignature(sig, dtype=dtype)
+
+
+def _as_prepared(sig: Signature, prepared) -> PreparedSignature:
+    if isinstance(prepared, PreparedSignature):
+        return prepared
+    # 旧形式 (linvs, logdets) のタプルや None が来たら作り直す
+    return prepare_signature(sig)
+
+
 def log_likelihood(x: np.ndarray, sig: Signature,
                    prepared=None) -> np.ndarray:
     """(n, nbands) の画素に対し (n, k) の対数尤度を返す。"""
-    linvs, logdets = prepared if prepared else prepare_signature(sig)
+    p = _as_prepared(sig, prepared)
+    x = np.asarray(x)
     out = np.empty((x.shape[0], sig.n_classes), dtype=np.float32)
-    const = sig.n_bands * math.log(2.0 * math.pi)
-    for i in range(sig.n_classes):
-        y = (x - sig.means[i]) @ linvs[i].T
-        maha = (y ** 2).sum(axis=1)
-        out[:, i] = -0.5 * (const + logdets[i] + maha)
+    for s in range(0, x.shape[0], CHUNK_PIXELS):
+        e = min(s + CHUNK_PIXELS, x.shape[0])
+        out[s:e] = p.log_likelihood(x[s:e])
     return out
 
 
 def classify_array(x: np.ndarray, sig: Signature,
                    prepared=None,
                    reject_percentile: Optional[float] = None):
-    """(n, nbands) を分類し、(クラス番号 1..k, 対数尤度) を返す。"""
-    ll = log_likelihood(x, sig, prepared)
-    cls = (np.argmax(ll, axis=1) + 1).astype(np.uint8)
-    best = ll.max(axis=1)
-    if reject_percentile is not None:
+    """(n, nbands) を分類し、(クラス番号 1..k, 対数尤度) を返す。
+
+    (n, k) の尤度配列全体は作らず、CHUNK_PIXELS ずつ評価して
+    最大値とその位置だけを残す。
+    """
+    p = _as_prepared(sig, prepared)
+    x = np.asarray(x)
+    n = x.shape[0]
+    cls = np.empty(n, dtype=np.uint8)
+    best = np.empty(n, dtype=np.float32)
+    for s in range(0, n, CHUNK_PIXELS):
+        e = min(s + CHUNK_PIXELS, n)
+        ll = p.log_likelihood(x[s:e])
+        idx = np.argmax(ll, axis=1)
+        cls[s:e] = idx + 1
+        best[s:e] = ll[np.arange(e - s), idx]
+    if reject_percentile is not None and n:
         thr = np.percentile(best, reject_percentile)
         cls[best < thr] = 0  # 0 = 未分類
     return cls, best

@@ -30,6 +30,8 @@ _CREATE_OPTS = [
     "COMPRESS=DEFLATE",
     "PREDICTOR=2",
     "BIGTIFF=IF_SAFER",
+    # 圧縮をコア数ぶんのスレッドで行う（出力内容は変わらない）
+    "NUM_THREADS=ALL_CPUS",
 ]
 
 Progress = Optional[Callable[[int, str], None]]
@@ -329,6 +331,8 @@ def clip_by_extent(src_path: str, out_path: str,
         dstNodata=nodata,
         creationOptions=_CREATE_OPTS,
         targetAlignedPixels=False,
+        multithread=True,
+        warpOptions=["NUM_THREADS=ALL_CPUS"],
     )
     gdal.Warp(out_path, src_path, options=opts)
     return out_path
@@ -345,6 +349,8 @@ def clip_by_mask(src_path: str, mask_path: str, out_path: str,
         dstNodata=nodata,
         creationOptions=_CREATE_OPTS,
         targetAlignedPixels=False,
+        multithread=True,
+        warpOptions=["NUM_THREADS=ALL_CPUS"],
     )
     gdal.Warp(out_path, src_path, options=opts)
     return out_path

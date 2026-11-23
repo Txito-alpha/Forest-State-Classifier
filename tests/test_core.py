@@ -101,7 +101,51 @@ def main():
     require(np.allclose(restored.covs, sig.covs), "共分散が復元できません")
     print("JSON往復: OK")
 
+    check_fast_likelihood(x, sig)
+
     print("\nすべて通りました。")
+
+
+def reference_log_likelihood(x, sig):
+    """0.3.0 までの実装（クラスごとのループ）。高速版の検証用。"""
+    linvs, logdets = rc.prepare_signature(sig)
+    const = sig.n_bands * np.log(2.0 * np.pi)
+    out = np.empty((x.shape[0], sig.n_classes))
+    for i in range(sig.n_classes):
+        y = (x - sig.means[i]) @ linvs[i].T
+        out[:, i] = -0.5 * (const + logdets[i] + (y ** 2).sum(axis=1))
+    return out
+
+
+def check_fast_likelihood(x, sig):
+    """行列積 1 回にまとめた尤度計算が、旧実装と一致すること。"""
+    ref = reference_log_likelihood(x, sig)
+    fast = rc.log_likelihood(x, sig)
+    rel = np.abs(fast - ref) / np.maximum(1.0, np.abs(ref))
+    require(rel.max() < 1e-5, "対数尤度が旧実装と一致しません (%g)" % rel.max())
+
+    # 分割処理の境目をまたいでも結果が変わらないこと
+    saved = rc.CHUNK_PIXELS
+    try:
+        rc.CHUNK_PIXELS = 777
+        cls_small, best_small = rc.classify_array(x, sig)
+    finally:
+        rc.CHUNK_PIXELS = saved
+    cls, best = rc.classify_array(x, sig)
+    require(np.array_equal(cls, cls_small), "分割の大きさで結果が変わりました")
+    require(np.allclose(best, best_small), "分割の大きさで尤度が変わりました")
+
+    # 上位 2 クラスがほぼ同点の画素を除けば、旧実装と同じクラスになること
+    srt = np.sort(ref, axis=1)
+    clear = (srt[:, -1] - srt[:, -2]) > 1e-6 * np.maximum(1.0, np.abs(srt[:, -1]))
+    require(np.array_equal(cls[clear], ref.argmax(axis=1)[clear] + 1),
+            "旧実装と分類結果が違います")
+
+    # 旧形式 (linvs, logdets) のタプルを渡しても動くこと
+    legacy = tuple(rc.prepare_signature(sig))
+    require(np.array_equal(rc.classify_array(x, sig, legacy)[0], cls),
+            "旧形式の前計算を渡すと結果が変わります")
+    print("高速版の尤度計算: OK（相対誤差 %.1e）" % rel.max())
 
 
 if __name__ == "__main__":

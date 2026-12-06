@@ -19,6 +19,7 @@ from . import batch
 from . import rinkyo_core as rc
 from . import rinkyo_raster as rr
 from .categories import apply_default_colors
+from .gdal_errors import widen_error_buffer
 
 MODE_SINGLE = "single"   # 1ファイル
 MODE_MOSAIC = "mosaic"   # フォルダ内のファイルを VRT にまとめて 1 回分類
@@ -152,6 +153,8 @@ class Runner:
 
     # -- 本体 --------------------------------------------------------------
     def run(self) -> Outcome:
+        # 作業スレッドで日本語を含む GDAL のエラーが途中で切れないように
+        widen_error_buffer()
         o = self.o
         if not o.inputs:
             raise ValueError("入力ファイルがありません")

@@ -48,6 +48,7 @@ classification are reimplemented in numpy.
 python3 tests/test_core.py    # numpy only
 python3 tests/test_batch.py   # numpy + GDAL (folder input)
 python3 tests/test_tif_labels.py   # numpy + GDAL (labels embedded in the TIF)
+python3 tests/test_gdal_errors.py  # numpy + GDAL (Japanese GDAL error messages)
 QT_QPA_PLATFORM=offscreen python3 tests/test_label_dialog.py   # PyQt5 (labelling dialog)
 ```
 

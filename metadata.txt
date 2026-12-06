@@ -4,7 +4,7 @@ qgisMinimumVersion=3.28
 description=Unsupervised classification of Sentinel-2 imagery for forest condition mapping, without GRASS GIS.
 description[ja]=衛星画像の教師なし分類による林況把握。GRASS GIS に依存しません。
 about=Implements the workflow of "Forest condition mapping using satellite imagery" (Hokkaido Research Organization, Forestry Research Institute, 2025) as a single plugin. Clustering and maximum likelihood classification are reimplemented in numpy, so no GRASS GIS installation or external process is required. Includes an interactive class labelling dialog with a Red-NIR scatter plot, raster attribute table output, signature reuse across years, class labels embedded in the classified GeoTIFF, per-subcompartment aggregation, and batch input from a folder (recursive search) as a mosaic or file by file.
-version=0.3.1
+version=0.3.2
 author=Hokkaido IT Team
 email=CHANGE_ME@example.com
 
@@ -20,7 +20,11 @@ hasProcessingProvider=yes
 
 tags=raster,classification,remote sensing,forestry,sentinel,unsupervised,landcover
 
-changelog=0.3.1
+changelog=0.3.2
+    - Fixed: GDAL のエラーが「UnicodeDecodeError: 'utf-8' codec can't decode byte ... in position 498: unexpected end of data」に化けて、本当の原因が分からなくなる不具合を修正。GDAL の Python バインディングは複数のエラーをつなげたメッセージを作業スレッドでは 499 バイトで切り詰めるため、パスに日本語が多いと文字の途中で切れていた。分類・意味づけ・小班集計の各処理の最初にエラー領域を広げ、GDAL の本来のエラーメッセージが表示されるようにした。
+    - Changed: 分類が失敗したとき、例外の種類にかかわらずトレースバックをログメッセージパネル（RinkyoClassifier）に残すようにした。
+    - Changed: 最尤法分類の高速化（二次形式の展開による行列積 1 回での尤度計算、CHUNK_PIXELS ずつの評価）と、GDAL の書き出し・切り抜きのマルチスレッド化（perf-fast-maxlik ブランチ）を取り込んだ。
+    0.3.1
     - Added: ツールバーの「教師なし分類を実行」にアイコンを追加（分類後の画像がモチーフ）。「分類結果の意味づけ…」もツールバーのボタンとして追加し、アイコンを付けた（散布図がモチーフ）。これまでメニューからしか実行できなかった。
     0.3.0
     - Added: 意味づけ（クラス名・色）を分類結果の TIF 本体に書き込むようにした。これまでクラス名はラスタ属性テーブル（.tif.aux.xml）にしか無く、TIF だけをコピー・共有したり .aux.xml が古い内容に戻ったりすると「class 1」などに戻っていた。色は従来どおり TIF のカラーマップ、クラス名はバンドのメタデータ（CLASS_<値>）、意味づけとシグネチャはドメイン FOREST_STATE_CLASSIFIER に埋め込む。分類直後から埋め込み、意味づけ画面の「適用」「OK」のたびに更新する。

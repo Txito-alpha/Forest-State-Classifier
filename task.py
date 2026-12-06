@@ -19,6 +19,7 @@ from qgis.core import Qgis, QgsMessageLog, QgsTask
 
 from .core import pipeline
 from .core import rinkyo_core as rc
+from .core.gdal_errors import describe
 
 LOG_TAG = "RinkyoClassifier"
 
@@ -138,15 +139,12 @@ class ClassifyTask(QgsTask):
             return True
         except pipeline.Canceled:
             return False
-        except RuntimeError as exc:
-            # classify_raster 内で中止された場合もここに来る
-            if self.isCanceled():
+        except Exception as exc:  # noqa: BLE001  ログに残して落とす
+            # classify_raster 内で中止された場合も RuntimeError でここに来る
+            if isinstance(exc, RuntimeError) and self.isCanceled():
                 return False
-            self.exception = str(exc)
-        except (OSError, ValueError, MemoryError) as exc:
-            self.exception = "%s: %s" % (type(exc).__name__, exc)
-        except Exception as exc:  # noqa: BLE001  最後の砦。ログに残して落とす
-            self.exception = "%s: %s" % (type(exc).__name__, exc)
+            self.exception = describe(exc)
+            # 原因を追えるよう、どの例外でもトレースバックをログに残す
             QgsMessageLog.logMessage(traceback.format_exc(), LOG_TAG,
                                      Qgis.Critical)
         finally:

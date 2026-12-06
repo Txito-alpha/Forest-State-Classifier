@@ -23,6 +23,7 @@ from qgis.core import (
 
 from ..core import batch, pipeline
 from ..core import rinkyo_core as rc
+from ..core.gdal_errors import describe
 
 INPUT = "INPUT"
 INPUT_MODE = "INPUT_MODE"
@@ -235,7 +236,7 @@ class UnsupervisedClassifyAlgorithm(QgsProcessingAlgorithm):
         except (RuntimeError, OSError, ValueError, MemoryError) as exc:
             if feedback.isCanceled():
                 return {OUTPUT: out_dir, CLASSIFIED_COUNT: 0}
-            raise QgsProcessingException(str(exc)) from exc
+            raise QgsProcessingException(describe(exc)) from exc
         if not outcome.results:
             feedback.pushWarning(
                 self.tr("既存の出力があるため、処理したファイルはありません。"))

@@ -22,6 +22,7 @@ import numpy as np
 from osgeo import gdal, ogr
 
 from .categories import DEFAULT_CATEGORIES
+from .gdal_errors import widen_error_buffer
 from .tif_labels import read_embedded_labels
 
 gdal.UseExceptions()
@@ -51,6 +52,7 @@ def zonal_class_counts(
           "pixel_area": 1画素の面積(m2),
         }
     """
+    widen_error_buffer()
     ras = gdal.Open(class_raster, gdal.GA_ReadOnly)
     w, h = ras.RasterXSize, ras.RasterYSize
     gt = ras.GetGeoTransform()

@@ -22,6 +22,7 @@ from qgis.core import (
 )
 
 from .core import pipeline, tif_labels
+from .core.gdal_errors import widen_error_buffer
 from .core.rinkyo_core import Signature
 from .core.rinkyo_raster import write_rat
 from .gui.label_dialog import (
@@ -48,6 +49,8 @@ class RinkyoClassifierPlugin:
 
     # -- QGIS インタフェース ----------------------------------------------
     def initGui(self):  # noqa: N802  QGIS の規約
+        # 意味づけの書き込みなど UI スレッドで GDAL を使う処理のため
+        widen_error_buffer()
         self.toolbar = self._shared_toolbar()
 
         run_action = QAction(self._icon("run_classify.png"),

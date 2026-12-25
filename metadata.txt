@@ -4,7 +4,7 @@ qgisMinimumVersion=3.28
 description=Unsupervised classification of Sentinel-2 imagery for forest condition mapping, without GRASS GIS.
 description[ja]=衛星画像の教師なし分類による林況把握。GRASS GIS に依存しません。
 about=Implements the workflow of "Forest condition mapping using satellite imagery" (Hokkaido Research Organization, Forestry Research Institute, 2025) as a single plugin. Clustering and maximum likelihood classification are reimplemented in numpy, so no GRASS GIS installation or external process is required. Includes an interactive class labelling dialog with a Red-NIR scatter plot, raster attribute table output, signature reuse across years, class labels embedded in the classified GeoTIFF, per-subcompartment aggregation, and batch input from a folder (recursive search) as a mosaic or file by file.
-version=0.3.2
+version=0.3.7
 author=Hokkaido IT Team
 email=CHANGE_ME@example.com
 
@@ -20,7 +20,27 @@ hasProcessingProvider=yes
 
 tags=raster,classification,remote sensing,forestry,sentinel,unsupervised,landcover
 
-changelog=0.3.2
+changelog=0.3.7
+    - Fixed: フォルダ処理などの分類中に QGIS が何も表示せずに落ちる（ヒープ破損 0xc0000374）不具合の原因を修正。作業スレッドから進捗のたびにタスクの説明文（QgsTask.setDescription）を書き換えており、画面側が同じ文字列を読むのと重なるとメモリが壊れていた。説明文の書き換えをやめ、進捗率の通知も 0.2 秒に 1 回までにした。処理の段階は <名前>_run.log で確認できる。
+    - Fixed: 分類の途中で止まると、不完全な <名前>_class.tif が残り、次回「スキップする」で処理済みとして扱われる不具合を修正。書き終わるまでは <名前>_class.tif.part に書き、完成してから本来の名前にする。上書きの途中で止まっても元の結果が残る。
+    - Fixed: GDAL 3.13 で、意味づけの「適用」「OK」を繰り返すたびに、内容が同じでも分類 TIF が約 6 KB ずつ大きくなる不具合を修正。ラスタ属性テーブル（RAT）の内容が変わっていないときは書き直さないようにした。
+    - Changed: ファイルごとの処理で結果が 200 件を超える場合は、地図への自動追加と意味づけ画面を省き、出力先だけを知らせるようにした（数千件の追加で QGIS が長時間固まるため）。意味づけは、必要なファイルを開いて「分類結果の意味づけ…」、またはプロセシング「意味づけを分類ラスタ（TIF）へ反映」で行う。
+    0.3.6
+    - Fixed: 数千枚の COG をまとめた VRT などを分類すると、標本抽出の最中に QGIS が何も表示せずに落ちる（ntdll.dll のヒープ破損 0xc0000374）不具合への対策。GDAL 3.10 以降の VRT は、複数の元ファイルにまたがる読み込みを既定で全コアのスレッドに分けて行う。このプラグインの処理中だけ、処理しているスレッドの設定で GDAL 内部の並列処理（VRT_NUM_THREADS / GDAL_NUM_THREADS）を 1 にする。QGIS の地図の描画など、ほかのスレッドには影響しない。
+    - Added: <名前>_run.log に、標本抽出する画像の大きさを書くようにした。
+    0.3.5
+    - Changed: 0.3.2 で取り込んだ GDAL の並列化（切り出しの multithread / NUM_THREADS=ALL_CPUS、GeoTIFF 圧縮の NUM_THREADS=ALL_CPUS）をやめ、0.3.1 までと同じ 1 スレッドに戻した。出力は同一。切り出しはコア数の多い PC では遅くなる。最尤法の計算の高速化はそのまま。
+    - Added: <名前>_run.log に処理範囲の指定と、ファイルごとの切り出しの開始・確認を書くようにした。
+    0.3.4
+    - Changed: 分類・バンド合成・小班集計を「512 行 x 全幅」ずつではなく、512 行 x 最大約 100 万画素の窓ごとに処理するようにした。これまでメモリの使用量が画像の幅に比例し、numpy の分だけで Sentinel-2 の 1 タイル幅（10980 画素）で約 700MB、3 タイル分のモザイク（32940 画素）で約 1.7GB 使っていた。0.3.4 では画像の大きさによらず約 140MB。分類結果・対数尤度・シグネチャは 0.3.3 と同一。
+    - Changed: 最尤法の特徴量の計算で大きな一時配列を作らないようにし、1 回に評価する画素数を 26 万から 6.5 万にした（50 クラスで約 250MB → 約 70MB。速さは変わらない）。
+    - Changed: 小班集計で、小班の番号を画像全体の大きさでメモリ上にラスタ化していたのをやめ、一時フォルダの GeoTIFF に書くようにした（モザイクでは数 GB になりえた）。
+    - Added: 出力フォルダに <名前>_run.log を書くようにした。処理の段階ごとに、時刻・QGIS のメモリ使用量・空きメモリを 1 行ずつディスクへ書き出す。QGIS が何も表示せずに落ちた場合も、最後の行でどこまで進んだかが分かる。
+    0.3.3
+    - Fixed: QGIS の Python に別の版の numpy が入っている環境で、分類を実行すると QGIS ごと落ちる（Windows fatal exception: code 0xc0000374 / access violation）不具合を修正。GDAL と numpy の連携部分（osgeo.gdal_array）が読み込めないと、GDAL はそのエラーを表示しようとし、それがタスクの作業スレッドで起きると QGIS が落ちていた。
+    - Changed: ラスタの読み書きを ReadAsArray / WriteArray から ReadRaster / WriteRaster に替え、osgeo.gdal_array を使わないようにした。numpy の環境が壊れていても分類・小班集計が動く。分類結果は従来と同一。
+    - Changed: 起動時に gdal_array が読み込めないと分かった場合、エラー画面を出さずにログメッセージパネルへ原因（使われている numpy の場所など）を書き、以後 gdal_array の読み込みを試さないようにした（ほかのプラグインの処理も、落ちる代わりに ImportError になる）。
+    0.3.2
     - Fixed: GDAL のエラーが「UnicodeDecodeError: 'utf-8' codec can't decode byte ... in position 498: unexpected end of data」に化けて、本当の原因が分からなくなる不具合を修正。GDAL の Python バインディングは複数のエラーをつなげたメッセージを作業スレッドでは 499 バイトで切り詰めるため、パスに日本語が多いと文字の途中で切れていた。分類・意味づけ・小班集計の各処理の最初にエラー領域を広げ、GDAL の本来のエラーメッセージが表示されるようにした。
     - Changed: 分類が失敗したとき、例外の種類にかかわらずトレースバックをログメッセージパネル（RinkyoClassifier）に残すようにした。
     - Changed: 最尤法分類の高速化（二次形式の展開による行列積 1 回での尤度計算、CHUNK_PIXELS ずつの評価）と、GDAL の書き出し・切り抜きのマルチスレッド化（perf-fast-maxlik ブランチ）を取り込んだ。

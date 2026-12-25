@@ -273,8 +273,9 @@ def cluster(
 # ---------------------------------------------------------------------------
 # 1 回に評価する画素数。(n, k) の尤度配列がこの大きさで頭打ちになる。
 # 512 行 x 10980 列（約 560 万画素）を一度に扱うと 50 クラスで 1GB を超え、
-# メモリの確保と転送だけで遅くなる。26 万画素なら 50 クラスでも約 50MB。
-CHUNK_PIXELS = 262144
+# メモリの確保と転送だけで遅くなる。6.5 万画素なら 50 クラスでも尤度と
+# 特徴量あわせて約 70MB。26 万画素と比べて速さは変わらなかった（0.3.4 で計測）。
+CHUNK_PIXELS = 65536
 
 
 class PreparedSignature:
@@ -340,11 +341,16 @@ class PreparedSignature:
 
     def features(self, x: np.ndarray) -> np.ndarray:
         """(n, nbands) → (n, 二次項 + 一次項 + 1) の特徴量。"""
-        z = ((np.asarray(x, dtype=np.float64) - self.center)
-             / self.scale).astype(self.dtype)
+        # 一時配列を増やさないよう、標準化はその場で行い、二次項は
+        # 列ごとに out へ直接書く（z[:, iu] のような (n, 二次項数) の
+        # 複製を 2 つ作ると、26 万画素で 60MB 余計に使う）
+        z = np.subtract(np.asarray(x, dtype=np.float64), self.center)
+        z /= self.scale
+        z = z.astype(self.dtype, copy=False)
         out = np.empty((z.shape[0], self.weights.shape[0]), dtype=self.dtype)
+        for j, (a, b) in enumerate(zip(*self.iu)):
+            np.multiply(z[:, a], z[:, b], out=out[:, j])
         nq = len(self.iu[0])
-        np.multiply(z[:, self.iu[0]], z[:, self.iu[1]], out=out[:, :nq])
         out[:, nq:nq + self.n_bands] = z
         out[:, -1] = 1.0
         return out

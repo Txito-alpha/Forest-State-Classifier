@@ -23,6 +23,7 @@ from qgis.core import (
 
 from .core import pipeline, tif_labels
 from .core.gdal_errors import widen_error_buffer
+from .core.runlog import RunLog
 from .core.rinkyo_core import Signature
 from .core.rinkyo_raster import write_rat
 from .gui.label_dialog import (
@@ -35,6 +36,9 @@ LOG_TAG = "RinkyoClassifier"
 TOOLBAR_NAME = "NationalForestToolbar"
 TOOLBAR_TITLE = "国有林ツール"
 MENU_TITLE = "&林況分類"
+# ファイルごとの処理で、結果がこの件数を超えたら地図へ自動で追加しない。
+# レイヤの追加は UI スレッドで行うので、数千件では QGIS が長時間固まる
+MAX_AUTO_LAYERS = 200
 
 
 class RinkyoClassifierPlugin:
@@ -239,7 +243,17 @@ class RinkyoClassifierPlugin:
             self.tr("林況分類"), self.tr("処理を開始しました。進捗はタスクマネージャに表示されます。"),
             level=Qgis.Info, duration=5)
 
+    @staticmethod
+    def _trace(task: ClassifyTask, msg: str) -> None:
+        """出力フォルダの <名前>_run.log に UI 側の段階を書き足す。"""
+        if not task.options.run_log:
+            return
+        log = RunLog(pipeline.run_log_path(task.options))
+        log.write(msg)
+        log.close()
+
     def _on_done(self, task: ClassifyTask):
+        self._trace(task, "QGIS: 結果の表示を開始")
         for msg in task.messages:
             QgsMessageLog.logMessage(msg, LOG_TAG, Qgis.Info)
         if not task.results:
@@ -259,6 +273,7 @@ class RinkyoClassifierPlugin:
 
         # 先に地図へ載せておき、意味づけ画面の「適用」で色とラベルを更新する
         apply_signature_style(layer, task.signature)
+        self._trace(task, "QGIS: 分類結果を地図に追加")
         QgsProject.instance().addMapLayer(layer)
         layer_ids = [layer.id()]
 
@@ -277,8 +292,10 @@ class RinkyoClassifierPlugin:
             self._restyle(layer_ids, signature)
             return error
 
+        self._trace(task, "QGIS: 意味づけ画面を表示")
         self._open_label_dialog(task.signature, on_apply, layer_ids,
                                 subject=layer.name())
+        self._trace(task, "QGIS: 表示まで完了")
 
     def _on_batch_done(self, task: ClassifyTask):
         """ファイルごと処理の完了。結果はレイヤグループにまとめて追加する。
@@ -286,7 +303,18 @@ class RinkyoClassifierPlugin:
         共通シグネチャなら意味づけは 1 回だけ行い、全結果に書き戻す。
         個別シグネチャの場合は件数が多くなりうるのでダイアログは出さず、
         必要なレイヤだけ「分類結果の意味づけ…」でやり直してもらう。
+
+        件数が MAX_AUTO_LAYERS を超える場合は、地図への追加も意味づけ画面も
+        省き、出力先だけを知らせる。
         """
+        if len(task.results) > MAX_AUTO_LAYERS:
+            self._trace(task, "QGIS: %d 件のため地図への追加を省略"
+                        % len(task.results))
+            self._push_summary(task, self.tr(
+                "%d 件（%s）。件数が多いため地図には追加していません。"
+                "必要なファイルだけ開いてください")
+                % (len(task.results), task.out_dir))
+            return
         project = QgsProject.instance()
         title = "%s %s" % (task.basename or self.tr("林況分類"),
                            self.tr("分類結果"))
@@ -424,6 +452,7 @@ class RinkyoClassifierPlugin:
                 level=Qgis.Success, duration=8)
 
     def _on_failed(self, task: ClassifyTask):
+        self._trace(task, "QGIS: 失敗または中止 %s" % (task.exception or ""))
         if task.exception:
             QgsMessageLog.logMessage(task.exception, LOG_TAG, Qgis.Critical)
             QMessageBox.critical(self.iface.mainWindow(), self.tr("エラー"),

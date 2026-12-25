@@ -176,7 +176,10 @@ def main():
 
         print(".aux.xml が古い内容に戻っても、反映ツールで修復できること:")
         aux = path + ".aux.xml"
-        os.remove(aux)
+        # 新しい GDAL では RAT が TIF 側に入り、.aux.xml が無いことがある。
+        # その場合も、下の確認（RAT が読めること）は同じように行う
+        if os.path.exists(aux):
+            os.remove(aux)
         _sig, note = tif_labels.apply_labels_to_raster(path)
         require("TIF" in note, "埋め込みから修復していません: %s" % note)
         ds = gdal.Open(path)

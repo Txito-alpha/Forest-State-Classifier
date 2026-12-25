@@ -238,9 +238,65 @@ def main():
         again = batch.find_rasters(root, None, True)
         require(len(again) == len(found), "出力ファイル名の除外が効いていません")
 
+        check_partial_output(tmp, found[0])
+
         print("\nすべて通りました。")
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
+
+
+def check_partial_output(tmp, src):
+    """途中で止まった分類が「既存の出力」として残らないこと（0.3.7）。"""
+    print("書きかけの結果を残さないこと:")
+    out = os.path.join(tmp, "partial")
+    final = os.path.join(out, "p_class.tif")
+    opts = dict(mode="single", inputs=[src], out_dir=out, basename="p",
+                write_likelihood=True)
+
+    def read_bytes(path):
+        with open(path, "rb") as fh:
+            return fh.read()
+
+    def interrupted():
+        seen = []
+
+        def progress(_pct, msg):
+            if "分類中" in msg:
+                # 書いている間は、完成前のファイルが本来の名前で見えない
+                seen.append(os.path.exists(final + ".part"))
+                raise OSError("途中で失敗")
+        try:
+            pipeline.Runner(base_opts(
+                existing=pipeline.EXISTING_OVERWRITE, **opts),
+                progress=progress).run()
+        except OSError:
+            require(seen == [True], ".part に書いていません")
+            return
+        raise RuntimeError("失敗が伝わっていません")
+
+    interrupted()
+    require(not [f for f in os.listdir(out) if not f.endswith("_run.log")],
+            "書きかけが残っています: %s" % os.listdir(out))
+    done = run(base_opts(existing=pipeline.EXISTING_SKIP, **opts))
+    require(len(done.results) == 1, "失敗したファイルがスキップされました")
+
+    before = read_bytes(final)
+    interrupted()
+    require(read_bytes(final) == before, "上書きの失敗で元の結果が変わりました")
+
+    print("古い .aux.xml が残らず、開いたままのファイルにも上書きできること:")
+    with open(final + ".aux.xml", "w", encoding="utf-8") as fh:
+        fh.write("<PAMDataset><Metadata><MDI key='OLD'>1</MDI></Metadata>"
+                 "</PAMDataset>")
+    opened = gdal.Open(final)
+    run(base_opts(existing=pipeline.EXISTING_OVERWRITE, **opts))
+    opened = None  # noqa: F841
+    ds = gdal.Open(final)
+    require(ds.GetMetadataItem("OLD") is None, "古い .aux.xml が残っています")
+    require(ds.GetRasterBand(1).Checksum() > 0, "上書き後に読めません")
+    ds = None
+    require(not [f for f in os.listdir(out) if ".part" in f],
+            ".part が残っています")
 
 
 if __name__ == "__main__":

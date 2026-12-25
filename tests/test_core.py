@@ -147,6 +147,25 @@ def check_fast_likelihood(x, sig):
             "旧形式の前計算を渡すと結果が変わります")
     print("高速版の尤度計算: OK（相対誤差 %.1e）" % rel.max())
 
+    check_no_set_description()
+
+
+def check_no_set_description():
+    """作業スレッドで動くコードが setDescription を呼んでいないこと。
+
+    QgsTask.setDescription を addTask の後に呼ぶとヒープが壊れて QGIS ごと
+    落ちる（0.3.7 で修正）。実際に動かす確認は tests/test_task.py。
+    """
+    import ast
+
+    path = os.path.join(os.path.dirname(__file__), "..", "task.py")
+    with open(path, encoding="utf-8") as fh:
+        tree = ast.parse(fh.read())
+    calls = [n.lineno for n in ast.walk(tree) if isinstance(n, ast.Attribute)
+             and n.attr == "setDescription"]
+    require(not calls, "task.py が setDescription を使っています: 行 %s" % calls)
+    print("setDescription を使っていないこと: OK")
+
 
 if __name__ == "__main__":
     main()

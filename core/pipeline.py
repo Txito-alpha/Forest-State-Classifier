@@ -20,6 +20,8 @@ from . import rinkyo_core as rc
 from . import rinkyo_raster as rr
 from .categories import apply_default_colors
 from .gdal_errors import widen_error_buffer
+from .gdal_io import WINDOW_PIXELS, count_windows, serial_gdal
+from .runlog import RunLog
 
 MODE_SINGLE = "single"   # 1ファイル
 MODE_MOSAIC = "mosaic"   # フォルダ内のファイルを VRT にまとめて 1 回分類
@@ -65,6 +67,8 @@ class Options:
     signature: Optional[rc.Signature] = None   # 既存シグネチャの再利用
     clip_extent: Optional[Sequence[float]] = None   # 入力と同じ CRS
     clip_mask_path: Optional[str] = None
+    # 出力フォルダに <名前>_run.log（進み具合とメモリの足跡）を書く
+    run_log: bool = True
 
 
 @dataclass
@@ -92,6 +96,11 @@ class Outcome:
     @property
     def is_batch(self) -> bool:
         return len(self.results) > 1 or bool(self.skipped or self.failures)
+
+
+def run_log_path(opts: Options) -> str:
+    """足跡ファイル（<名前>_run.log）のパス。"""
+    return os.path.join(opts.out_dir, (opts.basename or "rinkyo") + "_run.log")
 
 
 def ndvi_index(sig: rc.Signature) -> Optional[int]:
@@ -136,10 +145,13 @@ class Runner:
         self.is_canceled = is_canceled or (lambda: False)
         self.outcome = Outcome()
         self._log_cb = log
+        self.trace: Optional[RunLog] = None
 
     # -- 小道具 ------------------------------------------------------------
     def log(self, msg: str) -> None:
         self.outcome.messages.append(msg)
+        if self.trace:
+            self.trace.write(msg)
         if self._log_cb:
             self._log_cb(msg)
 
@@ -147,7 +159,13 @@ class Runner:
         if self.is_canceled():
             raise Canceled()
 
+    def _trace(self, msg: str) -> None:
+        if self.trace:
+            self.trace.write(msg)
+
     def _report(self, pct: float, msg: str) -> None:
+        if self.trace:
+            self.trace.progress(pct, msg)
         if self.progress:
             self.progress(min(99.0, pct), msg)
 
@@ -159,6 +177,36 @@ class Runner:
         if not o.inputs:
             raise ValueError("入力ファイルがありません")
         os.makedirs(o.out_dir, exist_ok=True)
+        if o.run_log:
+            self.trace = RunLog(run_log_path(o))
+            self.trace.header("分類を開始", {
+                "入力モード": o.mode,
+                "入力": "%d 件（先頭: %s）" % (len(o.inputs), o.inputs[0]),
+                "初期クラス数 / 標本数": "%d / %d" % (o.n_classes, o.max_samples),
+                "既存シグネチャ": "あり" if o.signature is not None else "なし",
+                "処理範囲": ("範囲 %s" % (tuple(o.clip_extent),) if o.clip_extent
+                         else "") + (" ポリゴン %s" % o.clip_mask_path
+                                     if o.clip_mask_path else "") or "指定なし",
+                "出力": o.out_dir,
+            })
+        try:
+            # GDAL 内部の並列処理（VRT の全コア読み込みなど）を止めて動かす
+            with serial_gdal():
+                self._trace("GDAL の内部並列を止めて実行（VRT_NUM_THREADS=1, "
+                            "GDAL_NUM_THREADS=1）")
+                outcome = self._run()
+        except BaseException as exc:
+            if self.trace:
+                self.trace.write("中断: %s: %s" % (type(exc).__name__, exc))
+            raise
+        finally:
+            if self.trace:
+                self.trace.close()
+                self.trace = None
+        return outcome
+
+    def _run(self) -> Outcome:
+        o = self.o
 
         if o.mode == MODE_SINGLE:
             jobs = [batch.Job(o.inputs[0], o.out_dir, o.basename)]
@@ -233,6 +281,8 @@ class Runner:
             self.log("完了 %d 件 / スキップ %d 件 / 失敗 %d 件"
                      % (len(self.outcome.results), len(self.outcome.skipped),
                         len(self.outcome.failures)))
+        if self.trace:
+            self.trace.write("分類処理が完了（このあと QGIS が結果を表示）")
         return self.outcome
 
     # -- 各段階 ------------------------------------------------------------
@@ -299,10 +349,12 @@ class Runner:
                         self._skip(job, "処理範囲と重なりません")
                         return None
                 out = os.path.join(job.out_dir, job.basename + "_clip_bbox.tif")
+                self._trace("範囲で切り出し: %s → %s" % (path, out))
                 path = rr.clip_by_extent(path, out, tuple(o.clip_extent),
                                          nodata=0.0 if o.nodata is None else o.nodata)
             if o.clip_mask_path:
                 out = os.path.join(job.out_dir, job.basename + "_clip.tif")
+                self._trace("ポリゴンで切り出し: %s → %s" % (path, out))
                 path = rr.clip_by_mask(path, o.clip_mask_path, out,
                                        nodata=0.0 if o.nodata is None else o.nodata)
         except RuntimeError as exc:
@@ -312,6 +364,7 @@ class Runner:
             self._skip(job, "切り出しに失敗しました（範囲外の可能性）: %s" % exc)
             return None
         if many:
+            self._trace("切り出し後の確認: %s" % path)
             probe, _ = rr.sample_raster(path, max_samples=2000,
                                         bands=o.bands, nodata=o.nodata)
             if not probe.size:
@@ -324,6 +377,12 @@ class Runner:
     def _build_signature(self, paths: Sequence[str], title: str,
                          base: float, span: float) -> rc.Signature:
         o = self.o
+        if self.trace:
+            self.trace.write("標本抽出を開始（%d ファイル）" % len(paths))
+            if len(paths) == 1:
+                info = batch.raster_info(paths[0])
+                self.trace.write("標本抽出: %s（%d x %d 画素・%d バンド）" % (
+                    paths[0], info.size[0], info.size[1], info.band_count))
         if len(paths) == 1:
             samples, names = rr.sample_raster(
                 paths[0], max_samples=o.max_samples, bands=o.bands,
@@ -340,6 +399,8 @@ class Runner:
         self.log("標本 %d 画素 / %d バンド（%d ファイル）"
                  % (samples.shape[0], samples.shape[1], len(paths)))
         self._check_cancel()
+        if self.trace:
+            self.trace.write("クラスタリングを開始")
         res = rc.cluster(
             samples,
             n_classes=o.n_classes,
@@ -371,8 +432,6 @@ class Runner:
         # （「分類結果の意味づけ…」が _class.tif の隣の json を探すため）
         res.signature_path = os.path.join(
             job.out_dir, job.basename + "_signature.json")
-        with open(res.signature_path, "w", encoding="utf-8") as fh:
-            fh.write(sig.to_json())
         res.result_path = os.path.join(job.out_dir, job.basename + "_class.tif")
         if o.write_likelihood:
             res.likelihood_path = os.path.join(
@@ -385,11 +444,25 @@ class Runner:
         def cb(pct, msg):
             self._report(base + pct * span / 100.0, prefix + msg)
 
+        if self.trace:
+            info = batch.raster_info(path)
+            if info.ok:
+                self.trace.write(
+                    "分類: %s（%d x %d 画素・%d バンド・%d クラス）→ 窓 %d 個"
+                    "（1 窓 最大 %d 画素）" % (
+                        path, info.size[0], info.size[1], info.band_count,
+                        sig.n_classes, count_windows(*info.size),
+                        WINDOW_PIXELS))
+
         rr.classify_raster(
             path, sig, res.result_path,
             bands=o.bands, nodata=o.nodata,
             likelihood_path=res.likelihood_path,
             progress=cb, is_canceled=self.is_canceled)
+        # 分類が終わってから書く。途中で止まったときに、前回の分類結果の隣へ
+        # 今回のシグネチャだけが置かれるのを防ぐ
+        with open(res.signature_path, "w", encoding="utf-8") as fh:
+            fh.write(sig.to_json())
         if many:
             self.log("完了: %s → %s" % (job.source, res.result_path))
         return res

@@ -15,7 +15,7 @@ from osgeo import gdal, osr
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
-from core import batch, pipeline  # noqa: E402
+from core import batch, parallel, pipeline  # noqa: E402
 from core import rinkyo_core as rc  # noqa: E402
 from core import rinkyo_raster as rr  # noqa: E402
 
@@ -161,6 +161,8 @@ def main():
         require(os.path.isfile(os.path.join(o3, "b", "c",
                                             "r_tile_3_class.tif")),
                 "フォルダ構成が再現されていません")
+
+        check_parallel(tmp, root, found)
 
         print("ファイルごと（個別シグネチャ・範囲指定）:")
         out = run(base_opts(mode="each", inputs=found, input_root=root,
@@ -324,6 +326,92 @@ def check_compression(path):
         rr.gdal.GetDriverByName = original
     require("COMPRESS=DEFLATE" in opts and "PREDICTOR=2" not in opts,
             "ZSTD が無いときの設定が違います: %s" % opts)
+
+
+# 指定のファイルに当たると、例外も出さずに死ぬ子プロセス
+CRASHING_WORKER = """
+import os, sys
+sys.path.insert(0, %r)
+from core import pipeline, worker
+original = pipeline.Runner._process
+def process(self, job, *args):
+    if job.basename.endswith("tile_1"):
+        os._exit(7)
+    return original(self, job, *args)
+pipeline.Runner._process = process
+worker.main()
+"""
+
+
+def check_parallel(tmp, root, found):
+    """別プロセスでの同時処理が、1 件ずつと同じ結果になること（0.3.9）。"""
+    def go(name, workers, **kw):
+        opts = dict(mode="each", inputs=found, input_root=root, basename="r",
+                    out_dir=os.path.join(tmp, name), workers=workers)
+        opts.update(kw)
+        return run(base_opts(**opts))
+
+    def pixels(out):
+        return {r.basename: (gdal.Open(r.result_path).ReadAsArray(),
+                             open(r.signature_path, encoding="utf-8").read())
+                for r in out.results}
+
+    def same(a, b):
+        require(sorted(a) == sorted(b), "出力の一覧が違います")
+        for k in a:
+            require(np.array_equal(a[k][0], b[k][0]), "画素が違います: %s" % k)
+            require(a[k][1] == b[k][1], "シグネチャが違います: %s" % k)
+
+    def leftovers(name):
+        return [f for _, _, fs in os.walk(os.path.join(tmp, name))
+                for f in fs if ".part" in f]
+
+    for shared in (True, False):
+        print("同時処理（%s）:" % ("共通シグネチャ" if shared else "個別"))
+        one = go("p1%d" % shared, 1, shared_signature=shared)
+        two = go("p2%d" % shared, 2, shared_signature=shared)
+        require(not two.failures, "失敗があります: %s" % two.failures)
+        require(any("同時に処理" in m for m in two.messages),
+                "同時処理になっていません")
+        require([r.basename for r in one.results]
+                == [r.basename for r in two.results], "結果の順が違います")
+        same(pixels(one), pixels(two))
+
+    original = parallel._WORKER
+    try:
+        print("子プロセスが落ちても、ほかのファイルは続くこと:")
+        parallel._WORKER = os.path.join(tmp, "crash.py")
+        with open(parallel._WORKER, "w", encoding="utf-8") as fh:
+            fh.write(CRASHING_WORKER % os.path.abspath(
+                os.path.join(os.path.dirname(__file__), "..")))
+        out = go("p3", 2)
+        require(len(out.failures) == 2
+                and all("tile_1" in f for f in out.failures),
+                "失敗の扱いが違います: %s" % out.failures)
+        require(len(out.results) == len(one.results) - 2, "残りが未処理です")
+        require(not leftovers("p3"), "書きかけが残っています")
+
+        print("子プロセスを起動できなければ 1 件ずつ処理すること:")
+        parallel._WORKER = os.path.join(tmp, "nothing.py")
+        out = go("p4", 2)
+        require(len(out.results) == len(one.results) and not out.failures,
+                "1 件ずつの処理に切り替わっていません")
+    finally:
+        parallel._WORKER = original
+
+    print("中止すると子プロセスを止め、書きかけを残さないこと:")
+    seen = []
+    try:
+        pipeline.Runner(
+            base_opts(mode="each", inputs=found, input_root=root, basename="r",
+                      out_dir=os.path.join(tmp, "p5"), workers=2),
+            progress=lambda _p, m: seen.append("同時に" in m),
+            is_canceled=lambda: any(seen)).run()
+    except pipeline.Canceled:
+        pass
+    else:
+        raise RuntimeError("中止されていません")
+    require(not leftovers("p5"), "書きかけが残っています")
 
 
 if __name__ == "__main__":

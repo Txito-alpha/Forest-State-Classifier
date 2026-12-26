@@ -38,6 +38,11 @@ classification are reimplemented in numpy.
 | Signature / シグネチャ | Domain `FOREST_STATE_CLASSIFIER`, item `SIGNATURE` inside the TIF, and `<name>_signature.json` |
 | Raster attribute table (QGIS legend) | `<name>_class.tif.aux.xml` (GeoTIFF cannot hold a RAT internally) |
 
+In file-by-file mode, several files are classified at once in separate processes
+("Files processed at once"; set it to 1 to process one at a time).
+ファイルごとの処理は、別プロセスで複数枚を同時に分類します
+（「同時に処理する枚数」。1 で 1 件ずつ）。
+
 ## Requirements
 
 - QGIS >= 3.28

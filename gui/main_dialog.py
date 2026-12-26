@@ -23,7 +23,7 @@ from qgis.core import (
 )
 from qgis.gui import QgsExtentGroupBox, QgsFileWidget, QgsMapLayerComboBox
 
-from ..core import batch, pipeline
+from ..core import batch, parallel, pipeline
 
 RASTER_FILTER = ("ラスタ (*.tif *.tiff *.vrt *.jp2 *.img);;すべて (*.*)")
 
@@ -122,10 +122,21 @@ class MainDialog(QDialog):
         self.keep_tree_check = QCheckBox(
             self.tr("入力のフォルダ構成を出力先に再現する"), self)
         self.keep_tree_check.setChecked(True)
+        self.workers = QSpinBox(self)
+        self.workers.setRange(1, parallel.MAX_WORKERS)
+        self.workers.setValue(parallel.default_workers())
+        self.workers.setToolTip(self.tr(
+            "別プロセスで同時に分類するファイル数です。増やすと速くなりますが、\n"
+            "CPU とメモリをその分使います。1 にすると 1 件ずつ処理します。"))
+        workers_row = QHBoxLayout()
+        workers_row.addWidget(QLabel(self.tr("同時に処理する枚数"), self))
+        workers_row.addWidget(self.workers)
+        workers_row.addStretch(1)
         each_opts = QVBoxLayout()
         each_opts.setContentsMargins(0, 0, 0, 0)
         each_opts.addWidget(self.shared_check)
         each_opts.addWidget(self.keep_tree_check)
+        each_opts.addLayout(workers_row)
 
         folder_page = QWidget(self)
         folder_form = QFormLayout(folder_page)
@@ -360,6 +371,7 @@ class MainDialog(QDialog):
         self.existing_combo.setEnabled(self.is_folder_mode())
         self.shared_check.setEnabled(each and not self.reuse_check.isChecked())
         self.keep_tree_check.setEnabled(each)
+        self.workers.setEnabled(each)
         if each:
             self.basename.setPlaceholderText(
                 self.tr("接頭辞（任意）: <接頭辞>_<元のファイル名>_class.tif"))
@@ -644,6 +656,7 @@ class MainDialog(QDialog):
             "existing": (self.existing_combo.currentData() if folder
                          else pipeline.EXISTING_OVERWRITE),
             "keep_tree": self.keep_tree_check.isChecked(),
+            "workers": self.workers.value(),
             "layer_name": layer_name,
             "bands": self.selected_bands(),
             "out_dir": self.out_dir.text().strip(),
@@ -681,6 +694,7 @@ class MainDialog(QDialog):
         s.setValue("folder_mode", self.folder_mode.currentData())
         s.setValue("shared_signature", self.shared_check.isChecked())
         s.setValue("keep_tree", self.keep_tree_check.isChecked())
+        s.setValue("workers", self.workers.value())
         s.setValue("existing", self.existing_combo.currentData())
         s.setValue("current_tab", self.tabs.currentIndex())
         s.endGroup()
@@ -715,6 +729,8 @@ class MainDialog(QDialog):
         self.shared_check.setChecked(
             s.value("shared_signature", True, type=bool))
         self.keep_tree_check.setChecked(s.value("keep_tree", True, type=bool))
+        self.workers.setValue(
+            s.value("workers", parallel.default_workers(), type=int))
         _select_data(self.existing_combo,
                      s.value("existing", pipeline.EXISTING_SKIP, type=str))
         self.tabs.setCurrentIndex(s.value("current_tab", 0, type=int))

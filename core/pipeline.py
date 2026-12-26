@@ -16,6 +16,7 @@ from dataclasses import dataclass, field
 from typing import Callable, List, Optional, Sequence
 
 from . import batch
+from . import parallel
 from . import rinkyo_core as rc
 from . import rinkyo_raster as rr
 from .categories import apply_default_colors
@@ -53,6 +54,7 @@ class Options:
     shared_signature: bool = True   # MODE_EACH で全ファイル共通のクラス定義にする
     keep_tree: bool = True          # MODE_EACH で相対フォルダ構成を再現する
     existing: str = EXISTING_SKIP   # 同名の出力があったときの扱い
+    workers: int = 1                # MODE_EACH で同時に処理するファイル数
 
     n_classes: int = 50
     max_samples: int = 100000
@@ -249,22 +251,18 @@ class Runner:
 
         # 3) 分類（共通シグネチャなら 45〜99%、個別なら 10〜99% を等分）
         base = 45.0 if shared is not None else 10.0
-        span = (99.0 - base) / len(stacks)
+        if o.mode == MODE_EACH and o.workers > 1 and len(stacks) > 1:
+            total = len(stacks)
+            stacks = parallel.run(self, stacks, shared, base, 99.0 - base)
+            # 子プロセスを使えず残った分は、続きの進捗で 1 件ずつ処理する
+            base += (99.0 - base) * (total - len(stacks)) / total
+        span = (99.0 - base) / max(1, len(stacks))
         for i, (job, path) in enumerate(stacks):
             self._check_cancel()
-            b = base + span * i
             try:
-                sig = shared
-                if sig is None:
-                    sig = self._build_signature([path], job.basename,
-                                                b, span * 0.4)
-                    finalize_signature(sig, self.log)
-                    cls_base, cls_span = b + span * 0.4, span * 0.6
-                else:
-                    cls_base, cls_span = b, span
-                res = self._classify(job, path, sig, cls_base, cls_span,
-                                     len(stacks) > 1, i, len(stacks))
-                self.outcome.results.append(res)
+                self.outcome.results.append(self._process(
+                    job, path, shared, base + span * i, span,
+                    len(stacks) > 1, i, len(stacks)))
             except Canceled:
                 raise
             except RuntimeError as exc:
@@ -286,6 +284,35 @@ class Runner:
         return self.outcome
 
     # -- 各段階 ------------------------------------------------------------
+    def _process(self, job: batch.Job, path: str,
+                 shared: Optional[rc.Signature], base: float, span: float,
+                 many: bool, index: int, total: int) -> Result:
+        """1 件の分類。shared が無ければ、そのファイルのクラス定義を作る。
+
+        同時処理の子プロセス（worker.py）も同じ関数を通る。
+        """
+        sig = shared
+        if sig is None:
+            sig = self._build_signature([path], job.basename, base, span * 0.4)
+            finalize_signature(sig, self.log)
+            base, span = base + span * 0.4, span * 0.6
+        return self._classify(job, path, sig, base, span, many, index, total)
+
+    def _result(self, job: batch.Job, path: str,
+                sig: rc.Signature) -> Result:
+        """1 件の出力先の一覧。"""
+        res = Result(source=job.source, out_dir=job.out_dir,
+                     basename=job.basename, stack_path=path, signature=sig)
+        # 共通シグネチャでも、各結果の隣に置いておく
+        # （「分類結果の意味づけ…」が _class.tif の隣の json を探すため）
+        res.signature_path = os.path.join(
+            job.out_dir, job.basename + "_signature.json")
+        res.result_path = os.path.join(job.out_dir, job.basename + "_class.tif")
+        if self.o.write_likelihood:
+            res.likelihood_path = os.path.join(
+                job.out_dir, job.basename + "_loglik.tif")
+        return res
+
     def _resolve_existing(self, job: batch.Job) -> Optional[batch.Job]:
         """同名の分類結果がある場合に、スキップするか別名にするかを決める。"""
         o = self.o
@@ -426,16 +453,7 @@ class Runner:
                   total: int) -> Result:
         o = self.o
         os.makedirs(job.out_dir, exist_ok=True)
-        res = Result(source=job.source, out_dir=job.out_dir,
-                     basename=job.basename, stack_path=path, signature=sig)
-        # 共通シグネチャでも、各結果の隣に置いておく
-        # （「分類結果の意味づけ…」が _class.tif の隣の json を探すため）
-        res.signature_path = os.path.join(
-            job.out_dir, job.basename + "_signature.json")
-        res.result_path = os.path.join(job.out_dir, job.basename + "_class.tif")
-        if o.write_likelihood:
-            res.likelihood_path = os.path.join(
-                job.out_dir, job.basename + "_loglik.tif")
+        res = self._result(job, path, sig)
 
         prefix = ("[%d/%d] %s: " % (index + 1, total,
                                     os.path.basename(job.source))

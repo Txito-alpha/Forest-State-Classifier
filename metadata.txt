@@ -4,7 +4,7 @@ qgisMinimumVersion=3.28
 description=Unsupervised classification of Sentinel-2 imagery for forest condition mapping, without GRASS GIS.
 description[ja]=衛星画像の教師なし分類による林況把握。GRASS GIS に依存しません。
 about=Implements the workflow of "Forest condition mapping using satellite imagery" (Hokkaido Research Organization, Forestry Research Institute, 2025) as a single plugin. Clustering and maximum likelihood classification are reimplemented in numpy, so no GRASS GIS installation or external process is required. Includes an interactive class labelling dialog with a Red-NIR scatter plot, raster attribute table output, signature reuse across years, class labels embedded in the classified GeoTIFF, per-subcompartment aggregation, and batch input from a folder (recursive search) as a mosaic or file by file.
-version=0.3.7
+version=0.3.8
 author=Hokkaido IT Team
 email=CHANGE_ME@example.com
 
@@ -20,7 +20,9 @@ hasProcessingProvider=yes
 
 tags=raster,classification,remote sensing,forestry,sentinel,unsupervised,landcover
 
-changelog=0.3.7
+changelog=0.3.8
+    - Changed: 分類結果 <名前>_class.tif の圧縮を ZSTD にし、書き出しを速くした（ZSTD の無い GDAL では DEFLATE）。画素の値は変わらない
+    0.3.7
     - Fixed: フォルダ処理などの分類中に QGIS が何も表示せずに落ちる（ヒープ破損 0xc0000374）不具合の原因を修正。作業スレッドから進捗のたびにタスクの説明文（QgsTask.setDescription）を書き換えており、画面側が同じ文字列を読むのと重なるとメモリが壊れていた。説明文の書き換えをやめ、進捗率の通知も 0.2 秒に 1 回までにした。処理の段階は <名前>_run.log で確認できる。
     - Fixed: 分類の途中で止まると、不完全な <名前>_class.tif が残り、次回「スキップする」で処理済みとして扱われる不具合を修正。書き終わるまでは <名前>_class.tif.part に書き、完成してから本来の名前にする。上書きの途中で止まっても元の結果が残る。
     - Fixed: GDAL 3.13 で、意味づけの「適用」「OK」を繰り返すたびに、内容が同じでも分類 TIF が約 6 KB ずつ大きくなる不具合を修正。ラスタ属性テーブル（RAT）の内容が変わっていないときは書き直さないようにした。

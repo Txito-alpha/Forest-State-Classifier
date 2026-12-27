@@ -17,6 +17,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 from core import batch, pipeline  # noqa: E402
 from core import rinkyo_core as rc  # noqa: E402
+from core import rinkyo_raster as rr  # noqa: E402
 
 gdal.UseExceptions()
 
@@ -134,6 +135,7 @@ def main():
         out = run(base_opts(mode="single", inputs=[found[0]],
                             out_dir=os.path.join(tmp, "o1"), basename="one"))
         require(len(out.results) == 1, "単一の結果数が違います")
+        check_compression(out.results[0].result_path)
 
         print("モザイク:")
         out = run(base_opts(mode="mosaic", inputs=found, input_root=root,
@@ -297,6 +299,31 @@ def check_partial_output(tmp, src):
     ds = None
     require(not [f for f in os.listdir(out) if ".part" in f],
             ".part が残っています")
+
+
+def check_compression(path):
+    """分類結果は ZSTD、ZSTD の無い GDAL では DEFLATE（0.3.8）。"""
+    print("分類結果の圧縮方式:")
+    ds = gdal.Open(path)
+    has_zstd = "<Value>ZSTD</Value>" in ds.GetDriver().GetMetadataItem(
+        "DMD_CREATIONOPTIONLIST")
+    codec = ds.GetMetadataItem("COMPRESSION", "IMAGE_STRUCTURE")
+    require(codec == ("ZSTD" if has_zstd else "DEFLATE"),
+            "圧縮方式が違います: %s" % codec)
+    ds = None
+
+    class NoZstd:
+        def GetMetadataItem(self, _key):
+            return "<Value>DEFLATE</Value>"
+
+    original = rr.gdal.GetDriverByName
+    rr.gdal.GetDriverByName = lambda _name: NoZstd()
+    try:
+        opts = rr._class_create_opts()
+    finally:
+        rr.gdal.GetDriverByName = original
+    require("COMPRESS=DEFLATE" in opts and "PREDICTOR=2" not in opts,
+            "ZSTD が無いときの設定が違います: %s" % opts)
 
 
 if __name__ == "__main__":

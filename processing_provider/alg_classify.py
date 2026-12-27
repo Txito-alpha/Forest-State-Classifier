@@ -21,7 +21,7 @@ from qgis.core import (
     QgsVectorFileWriter,
 )
 
-from ..core import batch, parallel, pipeline
+from ..core import batch, parallel, pipeline, tile_index
 from ..core import rinkyo_core as rc
 from ..core.gdal_errors import describe
 
@@ -34,6 +34,7 @@ SHARED_SIGNATURE = "SHARED_SIGNATURE"
 KEEP_TREE = "KEEP_TREE"
 WORKERS = "WORKERS"
 EXISTING = "EXISTING"
+TILE_INDEX = "TILE_INDEX"
 CLASSES = "CLASSES"
 SAMPLES = "SAMPLES"
 MIN_SIZE = "MIN_SIZE"
@@ -53,6 +54,10 @@ MODE_VALUES = [pipeline.MODE_SINGLE, pipeline.MODE_MOSAIC, pipeline.MODE_EACH]
 # EXISTING の選択肢（並び順 = 値）
 EXISTING_VALUES = [pipeline.EXISTING_SKIP, pipeline.EXISTING_OVERWRITE,
                    pipeline.EXISTING_RENAME]
+
+# TILE_INDEX の選択肢（並び順 = 値）
+TILE_INDEX_VALUES = [tile_index.PLACE_NONE, tile_index.PLACE_PARENT,
+                     tile_index.PLACE_SAME, tile_index.PLACE_ROOT]
 
 
 class UnsupervisedClassifyAlgorithm(QgsProcessingAlgorithm):
@@ -88,6 +93,13 @@ class UnsupervisedClassifyAlgorithm(QgsProcessingAlgorithm):
             EXISTING, self.tr("フォルダモード: 同名の出力があるとき"),
             options=[self.tr("スキップする"), self.tr("上書きする"),
                      self.tr("別名で保存する（_2 を付ける）")],
+            defaultValue=0))
+        self.addParameter(QgsProcessingParameterEnum(
+            TILE_INDEX, self.tr("ファイルごと: 図郭GeoPackageの出力"),
+            options=[self.tr("作らない"),
+                     self.tr("Classファイルの1つ上のフォルダ"),
+                     self.tr("Classファイルと同じフォルダ"),
+                     self.tr("出力フォルダに1つ")],
             defaultValue=0))
         self.addParameter(QgsProcessingParameterNumber(
             CLASSES, self.tr("初期クラス数"),
@@ -221,6 +233,8 @@ class UnsupervisedClassifyAlgorithm(QgsProcessingAlgorithm):
             clip_extent=clip_extent,
             clip_mask_path=mask_path,
             workers=self.parameterAsInt(parameters, WORKERS, context),
+            tile_index=TILE_INDEX_VALUES[self.parameterAsEnum(
+                parameters, TILE_INDEX, context)],
         )
 
         def progress(pct, msg):
@@ -283,7 +297,10 @@ class UnsupervisedClassifyAlgorithm(QgsProcessingAlgorithm):
             "「同名の出力があるとき」で、出力先に同名の分類結果がある場合に"
             "スキップするか、上書きするか、別名（_2）で保存するかを選べます。"
             "スキップは、途中で止まった一括処理を続きから流し直すときに"
-            "使えます。")
+            "使えます。\n\n"
+            "「図郭GeoPackageの出力」を選ぶと、分類結果 1 件を 1 図郭とした"
+            " <フォルダ名>_図郭.gpkg を作ります。QGIS で開いて図郭を"
+            "クリックすると、その Class ファイルを読み込めます。")
 
     def createInstance(self):
         return UnsupervisedClassifyAlgorithm()

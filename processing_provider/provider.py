@@ -37,5 +37,5 @@ class RinkyoProvider(QgsProcessingProvider):
 
     def icon(self):
         path = os.path.join(os.path.dirname(os.path.dirname(__file__)),
-                            "icon.png")
+                            "icons", "label_scatter.png")
         return QIcon(path) if os.path.exists(path) else QgsProcessingProvider.icon(self)

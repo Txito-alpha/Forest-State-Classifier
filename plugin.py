@@ -235,6 +235,8 @@ class RinkyoClassifierPlugin:
             existing=params["existing"],
             keep_tree=params["keep_tree"],
             workers=params["workers"],
+            tile_index=params["tile_index"],
+            info_cache=params["info_cache"],
         )
         task.taskCompleted.connect(lambda t=task: self._on_done(t))
         task.taskTerminated.connect(lambda t=task: self._on_failed(t))
@@ -438,6 +440,9 @@ class RinkyoClassifierPlugin:
     def _push_summary(self, task: ClassifyTask, what: str):
         outcome = task.outcome
         problems = (outcome.skipped + outcome.failures) if outcome else []
+        if outcome and outcome.tile_indexes:
+            what += self.tr("　図郭GeoPackage %d 個") % len(
+                outcome.tile_indexes)
         if problems:
             self.iface.messageBar().pushMessage(
                 self.tr("林況分類"),

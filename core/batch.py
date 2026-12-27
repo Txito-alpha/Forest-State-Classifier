@@ -14,13 +14,16 @@ License: GPL v2
 from __future__ import annotations
 
 import fnmatch
+import functools
 import os
+from concurrent.futures import ThreadPoolExecutor, wait
 from dataclasses import dataclass, field
 from typing import Callable, Dict, Iterable, List, Optional, Sequence, Tuple
 
 import numpy as np
 from osgeo import gdal, osr
 
+from .gdal_errors import widen_error_buffer
 from .rinkyo_raster import sample_raster
 
 gdal.UseExceptions()
@@ -30,6 +33,9 @@ DEFAULT_PATTERNS = "*.tif;*.tiff;*.vrt;*.jp2;*.img"
 # このプラグイン自身が書き出すファイル。入力フォルダの中に出力フォルダを
 # 置いた場合に、前回の結果を入力として拾ってしまわないよう除外する。
 OUTPUT_SUFFIXES = ("_class", "_loglik", "_clip", "_clip_bbox", "_mosaic")
+
+# ラスタの情報を調べるとき、同時に開く数
+INFO_WORKERS = 4
 
 Progress = Optional[Callable[[int, str], None]]
 
@@ -104,6 +110,22 @@ def find_rasters(folder: str, patterns: Optional[Iterable[str]] = None,
 # ---------------------------------------------------------------------------
 # 情報取得と整合チェック
 # ---------------------------------------------------------------------------
+@functools.lru_cache(maxsize=256)
+def _crs_key(wkt: str) -> str:
+    """WKT の比較用キー。数千枚でも WKT は数種類なので、結果を覚えておく。"""
+    if not wkt:
+        return ""
+    srs = osr.SpatialReference()
+    try:
+        srs.ImportFromWkt(wkt)
+        srs.AutoIdentifyEPSG()
+    except RuntimeError:
+        return wkt
+    name = srs.GetAuthorityName(None)
+    code = srs.GetAuthorityCode(None)
+    return "%s:%s" % (name, code) if name and code else srs.ExportToWkt()
+
+
 @dataclass
 class RasterInfo:
     path: str
@@ -118,17 +140,7 @@ class RasterInfo:
     @property
     def crs_key(self) -> str:
         """座標参照系の比較用キー（EPSG が取れればそれ、無ければ WKT）。"""
-        if not self.wkt:
-            return ""
-        srs = osr.SpatialReference()
-        try:
-            srs.ImportFromWkt(self.wkt)
-            srs.AutoIdentifyEPSG()
-        except RuntimeError:
-            return self.wkt
-        name = srs.GetAuthorityName(None)
-        code = srs.GetAuthorityCode(None)
-        return "%s:%s" % (name, code) if name and code else srs.ExportToWkt()
+        return _crs_key(self.wkt)
 
 
 def raster_info(path: str) -> RasterInfo:
@@ -160,6 +172,30 @@ def raster_info(path: str) -> RasterInfo:
         info.ok = False
         info.error = "バンドがありません"
     return info
+
+
+def raster_infos(paths: Sequence[str], workers: int = INFO_WORKERS,
+                 tick: Optional[Callable[[], None]] = None
+                 ) -> List[RasterInfo]:
+    """raster_info を同時に workers 枚ずつ行い、paths と同じ順で返す。
+
+    待っている間、呼び出したスレッドで tick を約 0.05 秒ごとに呼ぶ
+    （画面の更新用）。
+    """
+    with ThreadPoolExecutor(max_workers=max(1, workers),
+                            initializer=widen_error_buffer) as pool:
+        futures = [pool.submit(raster_info, p) for p in paths]
+        try:
+            pending = set(futures)
+            while pending:
+                _done, pending = wait(pending, timeout=0.05)
+                if tick:
+                    tick()
+            return [f.result() for f in futures]
+        except BaseException:
+            for f in futures:
+                f.cancel()
+            raise
 
 
 def check_inputs(paths: Sequence[str], bands: Optional[Sequence[int]] = None,

@@ -16,9 +16,11 @@ from dataclasses import dataclass, field
 from typing import Callable, List, Optional, Sequence
 
 from . import batch
+from . import info_cache
 from . import parallel
 from . import rinkyo_core as rc
 from . import rinkyo_raster as rr
+from . import tile_index
 from .categories import apply_default_colors
 from .gdal_errors import widen_error_buffer
 from .gdal_io import WINDOW_PIXELS, count_windows, serial_gdal
@@ -55,6 +57,8 @@ class Options:
     keep_tree: bool = True          # MODE_EACH で相対フォルダ構成を再現する
     existing: str = EXISTING_SKIP   # 同名の出力があったときの扱い
     workers: int = 1                # MODE_EACH で同時に処理するファイル数
+    # MODE_EACH で図郭 GeoPackage を作る場所（tile_index.PLACES。空なら作らない）
+    tile_index: str = tile_index.PLACE_NONE
 
     n_classes: int = 50
     max_samples: int = 100000
@@ -69,6 +73,8 @@ class Options:
     signature: Optional[rc.Signature] = None   # 既存シグネチャの再利用
     clip_extent: Optional[Sequence[float]] = None   # 入力と同じ CRS
     clip_mask_path: Optional[str] = None
+    # ラスタの情報の保存ファイル（info_cache）。空なら全ファイルを開いて調べる
+    info_cache: str = ""
     # 出力フォルダに <名前>_run.log（進み具合とメモリの足跡）を書く
     run_log: bool = True
 
@@ -94,6 +100,8 @@ class Outcome:
     failures: List[str] = field(default_factory=list)
     messages: List[str] = field(default_factory=list)
     shared_signature: Optional[rc.Signature] = None
+    # 書き出した図郭 GeoPackage
+    tile_indexes: List[str] = field(default_factory=list)
 
     @property
     def is_batch(self) -> bool:
@@ -142,12 +150,17 @@ class Runner:
             raise ValueError("不明な入力モード: %s" % opts.mode)
         if opts.existing not in EXISTING_POLICIES:
             raise ValueError("不明な既存出力の扱い: %s" % opts.existing)
+        if opts.tile_index not in tile_index.PLACES:
+            raise ValueError("不明な図郭 GeoPackage の置き場所: %s"
+                             % opts.tile_index)
         self.o = opts
         self.progress = progress
         self.is_canceled = is_canceled or (lambda: False)
         self.outcome = Outcome()
         self._log_cb = log
         self.trace: Optional[RunLog] = None
+        # スキップした入力の、既にある分類結果（図郭 GeoPackage には載せる）
+        self._existing_classes: List[str] = []
 
     # -- 小道具 ------------------------------------------------------------
     def log(self, msg: str) -> None:
@@ -197,6 +210,7 @@ class Runner:
                 self._trace("GDAL の内部並列を止めて実行（VRT_NUM_THREADS=1, "
                             "GDAL_NUM_THREADS=1）")
                 outcome = self._run()
+                self._write_tile_index()
         except BaseException as exc:
             if self.trace:
                 self.trace.write("中断: %s: %s" % (type(exc).__name__, exc))
@@ -283,6 +297,29 @@ class Runner:
             self.trace.write("分類処理が完了（このあと QGIS が結果を表示）")
         return self.outcome
 
+    def _write_tile_index(self) -> None:
+        """図郭 GeoPackage を書く。失敗しても分類結果はそのまま活かす。"""
+        o = self.o
+        if o.mode != MODE_EACH or not o.tile_index:
+            return
+        paths = sorted(self._existing_classes
+                       + [r.result_path for r in self.outcome.results])
+        plan = tile_index.plan(paths, o.out_dir, o.tile_index)
+        for gpkg, members in plan.items():
+            self._check_cancel()
+            self._report(99.0, "図郭 GeoPackage を作成中…")
+            try:
+                path, added = tile_index.write(
+                    gpkg, members, existing=o.existing,
+                    check=self._check_cancel)
+            except (RuntimeError, OSError, ValueError) as exc:
+                text = "図郭 GeoPackage を書けません: %s: %s" % (gpkg, exc)
+                self.outcome.failures.append(text)
+                self.log("失敗: " + text)
+                continue
+            self.outcome.tile_indexes.append(path)
+            self.log("図郭 GeoPackage: %s（%d 件を追加）" % (path, added))
+
     # -- 各段階 ------------------------------------------------------------
     def _process(self, job: batch.Job, path: str,
                  shared: Optional[rc.Signature], base: float, span: float,
@@ -330,6 +367,8 @@ class Runner:
                        % os.path.join(job.out_dir,
                                       job.basename + "_class.tif"))
             self.outcome.existing_skipped.append(job.source)
+            self._existing_classes.append(
+                os.path.join(job.out_dir, job.basename + "_class.tif"))
             return None
         name, n = job.basename, 2
         while taken("%s_%d" % (name, n)):
@@ -343,9 +382,12 @@ class Runner:
         o = self.o
         mosaic = o.mode == MODE_MOSAIC
         common = o.signature is not None or o.shared_signature
+        # 設定画面で調べてから変わっていないファイルは、開き直さない
+        infos = (info_cache.InfoCache(o.info_cache).lookup(o.inputs)
+                 if o.info_cache else {})
         ok, problems = batch.check_inputs(
             o.inputs, bands=o.bands, same_crs=mosaic,
-            same_bands=mosaic or common)
+            same_bands=mosaic or common, infos=infos)
         for p in problems:
             self.outcome.skipped.append(p)
             self.log("除外: %s" % p)

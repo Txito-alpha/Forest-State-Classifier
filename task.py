@@ -67,6 +67,7 @@ class ClassifyTask(QgsTask):
         keep_tree: bool = True,
         existing: str = pipeline.EXISTING_SKIP,
         workers: int = 1,
+        tile_index: str = "",
     ):
         title = "教師なし分類"
         if mode != pipeline.MODE_SINGLE:
@@ -87,6 +88,7 @@ class ClassifyTask(QgsTask):
             keep_tree=keep_tree,
             existing=existing,
             workers=workers,
+            tile_index=tile_index,
             n_classes=n_classes,
             max_samples=max_samples,
             min_class_size=min_class_size,

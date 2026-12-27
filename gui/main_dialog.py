@@ -23,11 +23,14 @@ from qgis.core import (
 )
 from qgis.gui import QgsExtentGroupBox, QgsFileWidget, QgsMapLayerComboBox
 
-from ..core import batch, parallel, pipeline
+from ..core import batch, parallel, pipeline, tile_index
 
 RASTER_FILTER = ("ラスタ (*.tif *.tiff *.vrt *.jp2 *.img);;すべて (*.*)")
 
 SETTINGS_GROUP = "HokkaidoITTeam/RinkyoClassifier"
+
+# 使用バンド欄に一度に表示する行数。これより多ければスクロールする
+BAND_ROWS = 4
 
 
 class MainDialog(QDialog):
@@ -154,7 +157,6 @@ class MainDialog(QDialog):
         self.input_stack.addWidget(folder_page)
 
         self.band_list = QListWidget(self)
-        self.band_list.setMaximumHeight(120)
         self.band_list.setToolTip(self.tr(
             "分類に使うバンドを選びます。Blue/Green/Red/NIR/NDVI の\n"
             "5バンド構成が既定です。フォルダ入力では1本目のファイルの\n"
@@ -175,6 +177,9 @@ class MainDialog(QDialog):
             "VRT などサイズの大きい画像を、指定範囲だけに切り出してから\n"
             "処理します。「現在のキャンバス範囲」または地図上での指定が\n"
             "使えます。"))
+        # 使わないことが多いので、開くたびに折りたたんだ状態から始める
+        self.extent_box.setSaveCollapsedState(False)
+        self.extent_box.setCollapsed(True)
         if self.iface is not None:
             self.extent_box.setMapCanvas(self.iface.mapCanvas())
         else:
@@ -284,12 +289,36 @@ class MainDialog(QDialog):
             "値が低い画素は、どのクラスにも似ていない場所です。\n"
             "現地確認の優先順位付けに使えます。"))
 
+        self.index_check = QCheckBox(self.tr("図郭GeoPackageを作る"), self)
+        self.index_check.setToolTip(self.tr(
+            "分類結果 1 件を 1 図郭とした <フォルダ名>_図郭.gpkg を作ります。\n"
+            "QGIS で開き、図郭をアクションでクリックすると、その Class\n"
+            "ファイルを読み込めます。「ファイルごと」の処理で使えます。\n"
+            "スキップした既存の分類結果も図郭に含めます。"))
+        self.index_place = QComboBox(self)
+        self.index_place.addItem(self.tr("Classファイルの1つ上のフォルダ"),
+                                 tile_index.PLACE_PARENT)
+        self.index_place.addItem(self.tr("Classファイルと同じフォルダ"),
+                                 tile_index.PLACE_SAME)
+        self.index_place.addItem(self.tr("出力フォルダに1つ"),
+                                 tile_index.PLACE_ROOT)
+        self.index_place.setToolTip(self.tr(
+            "ファイル名には、置いたフォルダの名前を使います。\n"
+            "1つ上: 計画区A/11_PD/…_class.tif なら 計画区A/計画区A_図郭.gpkg。\n"
+            "  出力フォルダ直下の Class ファイルは出力フォルダに置きます。\n"
+            "同名の GeoPackage があるときは「同名の出力があるとき」に従います。\n"
+            "スキップと上書きでは、今ある図郭を残して足りない図郭を足します。"))
+        index_row = QHBoxLayout()
+        index_row.addWidget(self.index_check)
+        index_row.addWidget(self.index_place, 1)
+
         out_box = QGroupBox(self.tr("出力"), self)
         out_form = QFormLayout(out_box)
         out_form.addRow(self.tr("出力フォルダ"), out_row)
         out_form.addRow(self.tr("ファイル名"), self.basename)
         out_form.addRow(self.tr("同名の出力があるとき"), self.existing_combo)
         out_form.addRow("", self.likelihood_check)
+        out_form.addRow("", index_row)
 
         self.note = QLabel(self.tr(
             "出力先に日本語や空白を含むパスも使えます。"
@@ -345,6 +374,7 @@ class MainDialog(QDialog):
         self.out_button.clicked.connect(self._pick_out_dir)
         self.reuse_button.clicked.connect(self._pick_signature)
         self.reuse_check.toggled.connect(self._toggle_reuse)
+        self.index_check.toggled.connect(self._update_folder_ui)
 
         self._restore()
         self._on_mode_changed()
@@ -372,6 +402,8 @@ class MainDialog(QDialog):
         self.shared_check.setEnabled(each and not self.reuse_check.isChecked())
         self.keep_tree_check.setEnabled(each)
         self.workers.setEnabled(each)
+        self.index_check.setEnabled(each)
+        self.index_place.setEnabled(each and self.index_check.isChecked())
         if each:
             self.basename.setPlaceholderText(
                 self.tr("接頭辞（任意）: <接頭辞>_<元のファイル名>_class.tif"))
@@ -546,6 +578,15 @@ class MainDialog(QDialog):
             item.setCheckState(previous.get(i, Qt.Checked)
                                if same_layout else Qt.Checked)
             item.setData(Qt.UserRole, i)
+        self._fit_band_list()
+
+    def _fit_band_list(self) -> None:
+        """使用バンド欄の高さを BAND_ROWS 行ぶんにする。"""
+        row = self.band_list.sizeHintForRow(0)
+        if row <= 0:    # 一覧が空のとき
+            row = self.band_list.fontMetrics().height() + 4
+        self.band_list.setFixedHeight(
+            row * BAND_ROWS + 2 * self.band_list.frameWidth())
 
     def selected_bands(self) -> List[int]:
         out = []
@@ -657,6 +698,10 @@ class MainDialog(QDialog):
                          else pipeline.EXISTING_OVERWRITE),
             "keep_tree": self.keep_tree_check.isChecked(),
             "workers": self.workers.value(),
+            "tile_index": (self.index_place.currentData()
+                           if mode == pipeline.MODE_EACH
+                           and self.index_check.isChecked()
+                           else tile_index.PLACE_NONE),
             "layer_name": layer_name,
             "bands": self.selected_bands(),
             "out_dir": self.out_dir.text().strip(),
@@ -696,6 +741,8 @@ class MainDialog(QDialog):
         s.setValue("keep_tree", self.keep_tree_check.isChecked())
         s.setValue("workers", self.workers.value())
         s.setValue("existing", self.existing_combo.currentData())
+        s.setValue("tile_index", self.index_check.isChecked())
+        s.setValue("tile_index_place", self.index_place.currentData())
         s.setValue("current_tab", self.tabs.currentIndex())
         s.endGroup()
 
@@ -733,6 +780,9 @@ class MainDialog(QDialog):
             s.value("workers", parallel.default_workers(), type=int))
         _select_data(self.existing_combo,
                      s.value("existing", pipeline.EXISTING_SKIP, type=str))
+        self.index_check.setChecked(s.value("tile_index", False, type=bool))
+        _select_data(self.index_place, s.value(
+            "tile_index_place", tile_index.PLACE_PARENT, type=str))
         self.tabs.setCurrentIndex(s.value("current_tab", 0, type=int))
         s.endGroup()
         if not self.out_dir.text():

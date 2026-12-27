@@ -43,6 +43,12 @@ In file-by-file mode, several files are classified at once in separate processes
 ファイルごとの処理は、別プロセスで複数枚を同時に分類します
 （「同時に処理する枚数」。1 で 1 件ずつ）。
 
+In file-by-file mode, a tile index `<folder>_図郭.gpkg` can be written as well: one
+polygon per classified raster, with a built-in style and an action that loads the
+classified TIF when a tile is clicked.
+ファイルごとの処理では、図郭 GeoPackage（`<フォルダ名>_図郭.gpkg`）も作れます。
+図郭をクリックすると、その分類結果を読み込みます。
+
 ## Requirements
 
 - QGIS >= 3.28
@@ -52,6 +58,7 @@ In file-by-file mode, several files are classified at once in separate processes
 ```
 python3 tests/test_core.py    # numpy only
 python3 tests/test_batch.py   # numpy + GDAL (folder input)
+python3 tests/test_tile_index.py  # numpy + GDAL (tile index GeoPackage)
 python3 tests/test_tif_labels.py   # numpy + GDAL (labels embedded in the TIF)
 python3 tests/test_gdal_errors.py  # numpy + GDAL (Japanese GDAL error messages)
 python3 tests/test_broken_gdal_array.py  # numpy + GDAL (QGIS with a mismatched numpy)

@@ -35,6 +35,7 @@ from typing import List, Optional, Tuple
 import numpy as np
 from osgeo import gdal
 
+from .gdal_errors import widen_error_buffer
 from .rinkyo_core import Signature
 
 gdal.UseExceptions()
@@ -248,6 +249,7 @@ def apply_labels_to_raster(raster_path: str,
     """
     from .rinkyo_raster import write_rat
 
+    widen_error_buffer()
     path = raster_file(raster_path)
     if not os.path.isfile(path):
         raise ValueError("ファイルがありません: %s" % path)

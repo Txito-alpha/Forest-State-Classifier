@@ -10,12 +10,15 @@ License: GPL v2
 
 from __future__ import annotations
 
+import os
+import shutil
 from typing import Callable, List, Optional, Sequence
 
 import numpy as np
 from osgeo import gdal, osr
 
 from .categories import color_for
+from .gdal_io import count_windows, iter_windows, read_array, write_array
 from .rinkyo_core import Signature, classify_array, prepare_signature
 from .tif_labels import embed_labels
 
@@ -30,9 +33,17 @@ _CREATE_OPTS = [
     "COMPRESS=DEFLATE",
     "PREDICTOR=2",
     "BIGTIFF=IF_SAFER",
+    # NUM_THREADS=ALL_CPUS（圧縮・切り出しの並列化）は 0.3.5 で外した。
+    # QGIS のタスクの中で 22 コアぶんのスレッドを GDAL に起動させたところ、
+    # 切り出し（gdal.Warp）の最中に QGIS が何も表示せずに落ちた。
+    # 時間のかかる最尤法の計算は numpy 側で並列に動くので、ここは
+    # 0.3.1 までと同じ 1 スレッドにする。
 ]
 
 Progress = Optional[Callable[[int, str], None]]
+
+# 書きかけの分類結果に付ける拡張子
+PART_SUFFIX = ".part"
 
 
 def _report(progress: Progress, pct: int, msg: str) -> None:
@@ -72,22 +83,20 @@ def stack_bands(band_paths: Sequence[str], out_path: str,
                              "揃えてから合成してください）" % p)
         srcs.append(ds)
 
-    block = 512
-    n_blocks = ((h + block - 1) // block) or 1
-    for bi, y in enumerate(range(0, h, block)):
-        rows = min(block, h - y)
+    n_win = count_windows(w, h) or 1
+    for wi, (x, y, cols, rows) in enumerate(iter_windows(w, h)):
         arrs = []
         for i, ds in enumerate(srcs):
-            a = ds.GetRasterBand(1).ReadAsArray(0, y, w, rows).astype(np.float32)
+            a = read_array(ds.GetRasterBand(1), x, y, cols, rows).astype(np.float32)
             arrs.append(a)
-            dst.GetRasterBand(i + 1).WriteArray(a, 0, y)
+            write_array(dst.GetRasterBand(i + 1), a, x, y)
         if add_ndvi:
             red = arrs[red_index]
             nir = arrs[nir_index]
             den = nir + red
             ndvi = np.where(den != 0, (nir - red) / np.where(den == 0, 1, den), 0)
-            dst.GetRasterBand(n_out).WriteArray(ndvi.astype(np.float32), 0, y)
-        _report(progress, (bi + 1) * 100 // n_blocks, "バンド合成中…")
+            write_array(dst.GetRasterBand(n_out), ndvi.astype(np.float32), x, y)
+        _report(progress, (wi + 1) * 100 // n_win, "バンド合成中…")
 
     names = ["Blue", "Green", "Red", "NIR"][:len(band_paths)]
     while len(names) < len(band_paths):
@@ -129,8 +138,8 @@ def sample_raster(path: str, max_samples: int = 100000,
     cols = []
     for k, b in enumerate(bands):
         band = ds.GetRasterBand(b)
-        buf = band.ReadAsArray(
-            0, 0, w, h, buf_xsize=len(xs), buf_ysize=len(ys),
+        buf = read_array(
+            band, 0, 0, w, h, buf_xsize=len(xs), buf_ysize=len(ys),
             resample_alg=gdal.GRIORA_NearestNeighbour,
         ).astype(np.float64).ravel()
         cols.append(buf)
@@ -159,7 +168,57 @@ def classify_raster(src_path: str, sig: Signature, out_path: str,
 
     likelihood_path を指定すると、採用クラスの対数尤度も出力する。
     値が低い画素は「どのクラスにも似ていない」＝要目視確認の場所になる。
+
+    書き終わるまでは <出力名>.part に書き、完成してから本来の名前にする。
+    途中で止まっても、不完全な TIF が「既存の出力」として残らず、
+    上書きの場合も元の結果が失われない。
     """
+    part = out_path + PART_SUFFIX
+    lik_part = likelihood_path + PART_SUFFIX if likelihood_path else None
+    parts = [p for p in (part, lik_part) if p]
+    try:
+        _classify_to(src_path, sig, part, bands, nodata, lik_part,
+                     progress, is_canceled)
+        # 分類結果の有無で「処理済み」を判断するので、分類結果は最後に置く
+        if likelihood_path:
+            _publish(lik_part, likelihood_path)
+        _publish(part, out_path)
+    except BaseException:
+        for p in parts:
+            _remove_quietly(p)
+            _remove_quietly(p + ".aux.xml")
+        raise
+    return out_path
+
+
+def _remove_quietly(path: str) -> None:
+    try:
+        os.remove(path)
+    except OSError:
+        pass
+
+
+def _publish(part: str, final: str) -> None:
+    """書き終えた part を final に置き換える（.aux.xml も揃える）。"""
+    for suffix in (".aux.xml", ""):
+        src, dst = part + suffix, final + suffix
+        if not os.path.exists(src):
+            # 前回の結果の .aux.xml が残ると、古い凡例で表示されてしまう
+            if os.path.exists(dst):
+                os.remove(dst)
+            continue
+        try:
+            os.replace(src, dst)
+        except PermissionError:
+            # Windows では、QGIS で開いているファイルは置き換えられない。
+            # 中身の書き写しはできるので、そちらで上書きする
+            shutil.copyfile(src, dst)
+            _remove_quietly(src)
+
+
+def _classify_to(src_path, sig, out_path, bands, nodata, likelihood_path,
+                 progress, is_canceled) -> None:
+    """classify_raster の本体。out_path へ直接書く。"""
     src = gdal.Open(src_path, gdal.GA_ReadOnly)
     w, h = src.RasterXSize, src.RasterYSize
     if bands is None:
@@ -169,59 +228,62 @@ def classify_raster(src_path: str, sig: Signature, out_path: str,
                          "一致しません" % (len(bands), sig.n_bands))
 
     drv = gdal.GetDriverByName("GTiff")
-    dst = drv.Create(out_path, w, h, 1, gdal.GDT_Byte, _CREATE_OPTS)
-    dst.SetGeoTransform(src.GetGeoTransform())
-    dst.SetProjection(src.GetProjection())
-    dst.GetRasterBand(1).SetNoDataValue(0)
-    # カラーテーブル (PhotometricInterpretation=Palette) は、GTiff の場合
-    # 画素を書き込み始めた後には設定できない (GDAL/libtiff の制約)。
-    # そのため RAT/カラーテーブルの適用はここで先に済ませる。
-    write_rat(dst, sig)
+    dst = lik = None
+    try:
+        dst = drv.Create(out_path, w, h, 1, gdal.GDT_Byte, _CREATE_OPTS)
+        dst.SetGeoTransform(src.GetGeoTransform())
+        dst.SetProjection(src.GetProjection())
+        dst.GetRasterBand(1).SetNoDataValue(0)
+        # カラーテーブル (PhotometricInterpretation=Palette) は、GTiff の場合
+        # 画素を書き込み始めた後には設定できない (GDAL/libtiff の制約)。
+        # そのため RAT/カラーテーブルの適用はここで先に済ませる。
+        write_rat(dst, sig)
 
-    lik = None
-    if likelihood_path:
-        lik = drv.Create(likelihood_path, w, h, 1, gdal.GDT_Float32,
-                         _CREATE_OPTS)
-        lik.SetGeoTransform(src.GetGeoTransform())
-        lik.SetProjection(src.GetProjection())
+        if likelihood_path:
+            lik = drv.Create(likelihood_path, w, h, 1, gdal.GDT_Float32,
+                             _CREATE_OPTS)
+            lik.SetGeoTransform(src.GetGeoTransform())
+            lik.SetProjection(src.GetProjection())
 
-    prepared = prepare_signature(sig)
-    block = 512
-    n_blocks = ((h + block - 1) // block) or 1
-    for bi, y in enumerate(range(0, h, block)):
-        if is_canceled and is_canceled():
-            dst = lik = None
-            gdal.Unlink(out_path)
-            raise RuntimeError("処理が中止されました")
-        rows = min(block, h - y)
-        stack = np.empty((rows * w, len(bands)), dtype=np.float64)
-        for k, b in enumerate(bands):
-            stack[:, k] = src.GetRasterBand(b).ReadAsArray(
-                0, y, w, rows).astype(np.float64).ravel()
+        prepared = prepare_signature(sig)
+        # 画像の幅によらずメモリを一定にするため、512 行 x 最大約 100 万画素の
+        # 窓ごとに処理する（幅 3 万画素のモザイクでも 1 窓 40MB 程度）
+        n_win = count_windows(w, h) or 1
+        srcb = [src.GetRasterBand(b) for b in bands]
+        for wi, (x, y, cols, rows) in enumerate(iter_windows(w, h)):
+            if is_canceled and is_canceled():
+                raise RuntimeError("処理が中止されました")
+            n = rows * cols
+            stack = np.empty((n, len(bands)), dtype=np.float64)
+            for k, band in enumerate(srcb):
+                # 代入で float64 に変換される（一時的な複製を作らない）
+                stack[:, k] = read_array(band, x, y, cols, rows).ravel()
 
-        valid = np.isfinite(stack).all(axis=1)
-        if nodata is not None:
-            valid &= ~(stack == nodata).all(axis=1)
+            valid = np.isfinite(stack).all(axis=1)
+            if nodata is not None:
+                valid &= ~(stack == nodata).all(axis=1)
 
-        out = np.zeros(rows * w, dtype=np.uint8)
-        best = np.full(rows * w, np.nan, dtype=np.float32)
-        if valid.any():
-            c, b_ = classify_array(stack[valid], sig, prepared)
-            out[valid] = c
-            best[valid] = b_
-        dst.GetRasterBand(1).WriteArray(out.reshape(rows, w), 0, y)
+            out = np.zeros(n, dtype=np.uint8)
+            best = np.full(n, np.nan, dtype=np.float32)
+            if valid.all():
+                out[:], best[:] = classify_array(stack, sig, prepared)
+            elif valid.any():
+                c, b_ = classify_array(stack[valid], sig, prepared)
+                out[valid] = c
+                best[valid] = b_
+            del stack
+            write_array(dst.GetRasterBand(1), out.reshape(rows, cols), x, y)
+            if lik is not None:
+                write_array(lik.GetRasterBand(1), best.reshape(rows, cols), x, y)
+            _report(progress, (wi + 1) * 100 // n_win,
+                    "分類中… %d / %d" % (wi + 1, n_win))
+
+        dst.FlushCache()
         if lik is not None:
-            lik.GetRasterBand(1).WriteArray(best.reshape(rows, w), 0, y)
-        _report(progress, (bi + 1) * 100 // n_blocks,
-                "分類中… %d / %d" % (bi + 1, n_blocks))
-
-    dst.FlushCache()
-    dst = None
-    if lik is not None:
-        lik.FlushCache()
-        lik = None
-    src = None
-    return out_path
+            lik.FlushCache()
+    finally:
+        # 失敗したときも必ず閉じる（開いたままだと書きかけを消せない）
+        dst = lik = src = None
 
 
 # ---------------------------------------------------------------------------
@@ -271,9 +333,11 @@ def write_rat(dataset, sig: Signature, labels: Optional[List[str]] = None,
         ct.SetColorEntry(i + 1, (r, g, b, 255))
 
     band = dataset.GetRasterBand(1)
-    band.SetDefaultRAT(rat)
     # GeoTIFF はタグを書き直すたびにファイル末尾へ追記するので、
-    # 色が変わっていなければカラーマップは書き直さない
+    # RAT・色が変わっていなければ書き直さない。GDAL 3.13 では中身が同じでも
+    # SetDefaultRAT を呼ぶたびに TIF が約 6 KB ずつ大きくなる
+    if not _same_rat(band.GetDefaultRAT(), rat):
+        band.SetDefaultRAT(rat)
     if not _same_color_table(band.GetRasterColorTable(), ct):
         band.SetRasterColorTable(ct)
     if band.GetRasterColorInterpretation() != gdal.GCI_PaletteIndex:
@@ -281,6 +345,31 @@ def write_rat(dataset, sig: Signature, labels: Optional[List[str]] = None,
     # RAT は GeoTIFF では .aux.xml 側に入るので、クラス名とシグネチャは
     # TIF 本体にも埋め込んでおく（TIF 単体で意味づけを持ち運べるように）
     embed_labels(dataset, sig, labels, colors)
+
+
+def _same_rat(a, b) -> bool:
+    """ラスタ属性テーブルの内容が同じか（a が無ければ False）。
+
+    .aux.xml が無い・古い場合は a が None や別の内容になるので、
+    その場合は False を返して書き直す（修復の動作を保つ）。
+    """
+    if a is None:
+        return False
+    rows, cols = b.GetRowCount(), b.GetColumnCount()
+    if a.GetRowCount() != rows or a.GetColumnCount() != cols:
+        return False
+    for c in range(cols):
+        if (a.GetNameOfCol(c) != b.GetNameOfCol(c)
+                or a.GetTypeOfCol(c) != b.GetTypeOfCol(c)
+                or a.GetUsageOfCol(c) != b.GetUsageOfCol(c)):
+            return False
+        for r in range(rows):
+            if b.GetTypeOfCol(c) == gdal.GFT_String:
+                if a.GetValueAsString(r, c) != b.GetValueAsString(r, c):
+                    return False
+            elif a.GetValueAsInt(r, c) != b.GetValueAsInt(r, c):
+                return False
+    return True
 
 
 def _same_color_table(a, b) -> bool:

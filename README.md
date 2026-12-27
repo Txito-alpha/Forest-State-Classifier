@@ -48,6 +48,10 @@ classification are reimplemented in numpy.
 python3 tests/test_core.py    # numpy only
 python3 tests/test_batch.py   # numpy + GDAL (folder input)
 python3 tests/test_tif_labels.py   # numpy + GDAL (labels embedded in the TIF)
+python3 tests/test_gdal_errors.py  # numpy + GDAL (Japanese GDAL error messages)
+python3 tests/test_broken_gdal_array.py  # numpy + GDAL (QGIS with a mismatched numpy)
+python3 tests/test_windows.py      # numpy + GDAL (window-by-window processing, memory)
+python3 tests/test_task.py         # QGIS Python (8000-file task must not crash QGIS)
 QT_QPA_PLATFORM=offscreen python3 tests/test_label_dialog.py   # PyQt5 (labelling dialog)
 ```
 

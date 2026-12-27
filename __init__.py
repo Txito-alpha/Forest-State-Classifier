@@ -37,9 +37,14 @@ def _check_numpy():
 
     # osgeo._gdal_array は QGIS 同梱の numpy に対してビルドされた
     # C拡張なので、numpy が差し替わっているとここで落ちる。
+    # 失敗時は C 拡張が sys.excepthook で「表示」しようとするので、
+    # QGIS のエラー画面を出さずに内容だけ受け取る。
+    printed = []
+    hook = sys.excepthook
+    sys.excepthook = lambda t, v, tb: printed.append("%s: %s" % (t.__name__, v))
     try:
         from osgeo import gdal_array  # noqa: F401
-    except ImportError as exc:
+    except Exception as exc:  # noqa: BLE001  numpy 側の例外の種類は版で違う
         qgis_site = os.path.join(sys.prefix, "Lib", "site-packages")
         loaded = os.path.dirname(os.path.dirname(numpy.__file__))
         hint = ""
@@ -48,8 +53,19 @@ def _check_numpy():
                     "  使用中: %s\n  QGIS側: %s\n"
                     "先に読まれている方を無効化（フォルダ名を変更）してから "
                     "QGIS を再起動してください。" % (loaded, qgis_site))
-        return ("numpy %s と GDAL の Python バインディングが噛み合っていません。\n%s%s"
-                % (numpy.__version__, exc, hint))
+        # 壊れた C 拡張の読み込みを二度と試させない。試すたびにエラー表示が
+        # 走り、それが作業スレッドだと QGIS ごと落ちる。None を入れておくと
+        # 以後の import は表示なしで ImportError になる。
+        sys.modules["osgeo.gdal_array"] = None
+        detail = "\n".join(printed + [str(exc)])
+        return ("numpy %s と GDAL の Python バインディング（osgeo.gdal_array）が"
+                "噛み合っていません。\n%s%s\n\n"
+                "このプラグインは gdal_array を使わないので動作しますが、"
+                "ほかのプラグインなどで gdal_array を使う処理（ReadAsArray など）"
+                "はエラーになります。"
+                % (numpy.__version__, detail, hint))
+    finally:
+        sys.excepthook = hook
     return None
 
 
@@ -84,11 +100,12 @@ def classFactory(iface):  # noqa: N802  QGIS の規約
     if problem:
         from qgis.core import Qgis, QgsMessageLog
 
-        QgsMessageLog.logMessage(problem, "RinkyoClassifier", Qgis.Critical)
+        QgsMessageLog.logMessage(problem, "RinkyoClassifier", Qgis.Warning)
         iface.messageBar().pushMessage(
             "林況分類",
-            "numpy の環境に問題があります。ログメッセージパネルを確認してください。",
-            level=Qgis.Critical, duration=0)
+            "QGIS の numpy の環境に問題があります（このプラグインは動作します）。"
+            "ログメッセージパネルを確認してください。",
+            level=Qgis.Warning, duration=0)
 
     from .plugin import RinkyoClassifierPlugin
     return RinkyoClassifierPlugin(iface)

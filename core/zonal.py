@@ -15,6 +15,8 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
+import tempfile
 
 from typing import Callable, Dict, List, Optional, Sequence
 
@@ -22,6 +24,8 @@ import numpy as np
 from osgeo import gdal, ogr
 
 from .categories import DEFAULT_CATEGORIES
+from .gdal_errors import widen_error_buffer
+from .gdal_io import count_windows, iter_windows, read_array, serial_gdal
 from .tif_labels import read_embedded_labels
 
 gdal.UseExceptions()
@@ -51,6 +55,14 @@ def zonal_class_counts(
           "pixel_area": 1画素の面積(m2),
         }
     """
+    widen_error_buffer()
+    with serial_gdal():
+        return _zonal_class_counts(class_raster, polygon_path, layer_name,
+                                   where, feature_ids, key_fields, progress)
+
+
+def _zonal_class_counts(class_raster, polygon_path, layer_name, where,
+                        feature_ids, key_fields, progress):
     ras = gdal.Open(class_raster, gdal.GA_ReadOnly)
     w, h = ras.RasterXSize, ras.RasterYSize
     gt = ras.GetGeoTransform()
@@ -111,27 +123,30 @@ def zonal_class_counts(
         raise ValueError("対象となるポリゴンがありません")
 
     _report(progress, 10, "小班をラスタ化中… %d 件" % n_zones)
-    zone_ras = _rasterize_index(mem_lyr, w, h, gt, proj, n_zones)
+    tmp_dir = tempfile.mkdtemp(prefix="fsc_zonal_")
+    try:
+        zone_ras = _rasterize_index(mem_lyr, w, h, gt, proj, n_zones,
+                                    os.path.join(tmp_dir, "zones.tif"))
 
-    # --- ブロックごとに数える ---------------------------------------------
-    counts = np.zeros((n_zones + 1, n_classes), dtype=np.int64)
-    block = 512
-    n_blocks = ((h + block - 1) // block) or 1
-    for bi, y in enumerate(range(0, h, block)):
-        rows = min(block, h - y)
-        z = zone_ras.GetRasterBand(1).ReadAsArray(0, y, w, rows).ravel()
-        c = band.ReadAsArray(0, y, w, rows).ravel().astype(np.int64)
-        sel = z > 0
-        if sel.any():
-            c = np.clip(c[sel], 0, n_classes - 1)
-            flat = z[sel].astype(np.int64) * n_classes + c
-            counts += np.bincount(
-                flat, minlength=(n_zones + 1) * n_classes
-            ).reshape(n_zones + 1, n_classes)
-        _report(progress, 10 + (bi + 1) * 85 // n_blocks,
-                "集計中… %d / %d" % (bi + 1, n_blocks))
-
-    zone_ras = None
+        # --- 窓ごとに数える（メモリは画像の大きさによらず一定） ------------
+        counts = np.zeros((n_zones + 1, n_classes), dtype=np.int64)
+        zone_band = zone_ras.GetRasterBand(1)
+        n_win = count_windows(w, h) or 1
+        for wi, (x, y, cols, rows) in enumerate(iter_windows(w, h)):
+            z = read_array(zone_band, x, y, cols, rows).ravel()
+            c = read_array(band, x, y, cols, rows).ravel()
+            sel = z > 0
+            if sel.any():
+                c = np.clip(c[sel].astype(np.int64), 0, n_classes - 1)
+                flat = z[sel].astype(np.int64) * n_classes + c
+                counts += np.bincount(
+                    flat, minlength=(n_zones + 1) * n_classes
+                ).reshape(n_zones + 1, n_classes)
+            _report(progress, 10 + (wi + 1) * 85 // n_win,
+                    "集計中… %d / %d" % (wi + 1, n_win))
+        zone_band = zone_ras = None
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
     ras = None
     return {
         "keys": keys,
@@ -192,17 +207,24 @@ def to_records(result: Dict[str, object],
 
 
 # ---------------------------------------------------------------------------
-def _rasterize_index(layer, w, h, gt, proj, n_zones):
-    """ポリゴンを連番でラスタ化する。1600 件を超えたら 32bit に切り替える。"""
+def _rasterize_index(layer, w, h, gt, proj, n_zones, path):
+    """ポリゴンを連番でラスタ化する。65535 件以上なら 32bit に切り替える。
+
+    画像全体の大きさのラスタをメモリ上に作ると、モザイクでは数 GB に
+    なるので、一時フォルダの GeoTIFF（タイル・圧縮）に書く。
+    """
     dtype = gdal.GDT_UInt16 if n_zones < 65535 else gdal.GDT_UInt32
-    drv = gdal.GetDriverByName("MEM")
-    ds = drv.Create("", w, h, 1, dtype)
+    drv = gdal.GetDriverByName("GTiff")
+    ds = drv.Create(path, w, h, 1, dtype,
+                    ["TILED=YES", "BLOCKXSIZE=512", "BLOCKYSIZE=512",
+                     "COMPRESS=DEFLATE", "SPARSE_OK=TRUE",
+                     "BIGTIFF=IF_SAFER"])
     ds.SetGeoTransform(gt)
     ds.SetProjection(proj)
-    ds.GetRasterBand(1).Fill(0)
     gdal.RasterizeLayer(ds, [1], layer,
                         options=["ATTRIBUTE=%s" % _INDEX_FIELD,
                                  "ALL_TOUCHED=FALSE"])
+    ds.FlushCache()
     return ds
 
 

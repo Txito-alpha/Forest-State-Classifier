@@ -12,6 +12,7 @@ License: GPL v2
 
 from __future__ import annotations
 
+import time
 import traceback
 from typing import List, Optional, Sequence
 
@@ -19,8 +20,12 @@ from qgis.core import Qgis, QgsMessageLog, QgsTask
 
 from .core import pipeline
 from .core import rinkyo_core as rc
+from .core.gdal_errors import describe
 
 LOG_TAG = "RinkyoClassifier"
+
+# 進捗率を画面へ伝える間隔（秒）
+_PROGRESS_INTERVAL = 0.2
 
 
 class ClassifyTask(QgsTask):
@@ -95,6 +100,7 @@ class ClassifyTask(QgsTask):
             clip_mask_path=clip_mask_path,
         )
 
+        self._last_progress: Optional[float] = None
         self.outcome: Optional[pipeline.Outcome] = None
         self.messages: List[str] = []
         self.exception: Optional[str] = None
@@ -125,9 +131,20 @@ class ClassifyTask(QgsTask):
         return self.results[0].signature_path if self.results else None
 
     # -- 本体 --------------------------------------------------------------
-    def _progress(self, pct: float, msg: str) -> None:
+    def _progress(self, pct: float, _msg: str) -> None:
+        """作業スレッドから進捗率だけを画面へ伝える。
+
+        ここで setDescription() を呼んではいけない。QGIS は説明文を排他なしで
+        書き換えるので、画面側（ステータスバーやタスク一覧）が読むのと
+        重なるとヒープが壊れ、QGIS ごと落ちる（0xc0000374）。QGIS の仕様でも
+        addTask() の前にだけ呼べる。段階の説明は <名前>_run.log に残る。
+        """
+        now = time.monotonic()
+        if (self._last_progress is not None
+                and now - self._last_progress < _PROGRESS_INTERVAL):
+            return
+        self._last_progress = now
         self.setProgress(min(99.0, float(pct)))
-        self.setDescription(msg)
 
     def run(self) -> bool:
         runner = pipeline.Runner(self.options, progress=self._progress,
@@ -138,15 +155,12 @@ class ClassifyTask(QgsTask):
             return True
         except pipeline.Canceled:
             return False
-        except RuntimeError as exc:
-            # classify_raster 内で中止された場合もここに来る
-            if self.isCanceled():
+        except Exception as exc:  # noqa: BLE001  ログに残して落とす
+            # classify_raster 内で中止された場合も RuntimeError でここに来る
+            if isinstance(exc, RuntimeError) and self.isCanceled():
                 return False
-            self.exception = str(exc)
-        except (OSError, ValueError, MemoryError) as exc:
-            self.exception = "%s: %s" % (type(exc).__name__, exc)
-        except Exception as exc:  # noqa: BLE001  最後の砦。ログに残して落とす
-            self.exception = "%s: %s" % (type(exc).__name__, exc)
+            self.exception = describe(exc)
+            # 原因を追えるよう、どの例外でもトレースバックをログに残す
             QgsMessageLog.logMessage(traceback.format_exc(), LOG_TAG,
                                      Qgis.Critical)
         finally:

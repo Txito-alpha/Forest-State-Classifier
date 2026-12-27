@@ -21,7 +21,7 @@ from qgis.core import (
     QgsVectorFileWriter,
 )
 
-from ..core import batch, pipeline
+from ..core import batch, parallel, pipeline
 from ..core import rinkyo_core as rc
 from ..core.gdal_errors import describe
 
@@ -32,6 +32,7 @@ RECURSIVE = "RECURSIVE"
 PATTERN = "PATTERN"
 SHARED_SIGNATURE = "SHARED_SIGNATURE"
 KEEP_TREE = "KEEP_TREE"
+WORKERS = "WORKERS"
 EXISTING = "EXISTING"
 CLASSES = "CLASSES"
 SAMPLES = "SAMPLES"
@@ -79,6 +80,10 @@ class UnsupervisedClassifyAlgorithm(QgsProcessingAlgorithm):
         self.addParameter(QgsProcessingParameterBoolean(
             KEEP_TREE,
             self.tr("ファイルごと: 入力のフォルダ構成を出力先に再現する"), True))
+        self.addParameter(QgsProcessingParameterNumber(
+            WORKERS, self.tr("ファイルごと: 同時に処理する枚数"),
+            QgsProcessingParameterNumber.Integer, parallel.default_workers(),
+            False, 1, parallel.MAX_WORKERS))
         self.addParameter(QgsProcessingParameterEnum(
             EXISTING, self.tr("フォルダモード: 同名の出力があるとき"),
             options=[self.tr("スキップする"), self.tr("上書きする"),
@@ -215,6 +220,7 @@ class UnsupervisedClassifyAlgorithm(QgsProcessingAlgorithm):
             signature=signature,
             clip_extent=clip_extent,
             clip_mask_path=mask_path,
+            workers=self.parameterAsInt(parameters, WORKERS, context),
         )
 
         def progress(pct, msg):

@@ -66,6 +66,7 @@ class ClassifyTask(QgsTask):
         shared_signature: bool = True,
         keep_tree: bool = True,
         existing: str = pipeline.EXISTING_SKIP,
+        workers: int = 1,
     ):
         title = "教師なし分類"
         if mode != pipeline.MODE_SINGLE:
@@ -85,6 +86,7 @@ class ClassifyTask(QgsTask):
             shared_signature=shared_signature,
             keep_tree=keep_tree,
             existing=existing,
+            workers=workers,
             n_classes=n_classes,
             max_samples=max_samples,
             min_class_size=min_class_size,

@@ -234,6 +234,7 @@ class RinkyoClassifierPlugin:
             shared_signature=params["shared_signature"],
             existing=params["existing"],
             keep_tree=params["keep_tree"],
+            workers=params["workers"],
         )
         task.taskCompleted.connect(lambda t=task: self._on_done(t))
         task.taskTerminated.connect(lambda t=task: self._on_failed(t))

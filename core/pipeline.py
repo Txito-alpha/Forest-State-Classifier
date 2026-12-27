@@ -16,6 +16,7 @@ from dataclasses import dataclass, field
 from typing import Callable, List, Optional, Sequence
 
 from . import batch
+from . import info_cache
 from . import parallel
 from . import rinkyo_core as rc
 from . import rinkyo_raster as rr
@@ -72,6 +73,8 @@ class Options:
     signature: Optional[rc.Signature] = None   # 既存シグネチャの再利用
     clip_extent: Optional[Sequence[float]] = None   # 入力と同じ CRS
     clip_mask_path: Optional[str] = None
+    # ラスタの情報の保存ファイル（info_cache）。空なら全ファイルを開いて調べる
+    info_cache: str = ""
     # 出力フォルダに <名前>_run.log（進み具合とメモリの足跡）を書く
     run_log: bool = True
 
@@ -379,9 +382,12 @@ class Runner:
         o = self.o
         mosaic = o.mode == MODE_MOSAIC
         common = o.signature is not None or o.shared_signature
+        # 設定画面で調べてから変わっていないファイルは、開き直さない
+        infos = (info_cache.InfoCache(o.info_cache).lookup(o.inputs)
+                 if o.info_cache else {})
         ok, problems = batch.check_inputs(
             o.inputs, bands=o.bands, same_crs=mosaic,
-            same_bands=mosaic or common)
+            same_bands=mosaic or common, infos=infos)
         for p in problems:
             self.outcome.skipped.append(p)
             self.log("除外: %s" % p)

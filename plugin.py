@@ -236,6 +236,7 @@ class RinkyoClassifierPlugin:
             keep_tree=params["keep_tree"],
             workers=params["workers"],
             tile_index=params["tile_index"],
+            info_cache=params["info_cache"],
         )
         task.taskCompleted.connect(lambda t=task: self._on_done(t))
         task.taskTerminated.connect(lambda t=task: self._on_failed(t))

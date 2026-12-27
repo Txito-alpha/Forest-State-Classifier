@@ -10,7 +10,7 @@ from __future__ import annotations
 import os
 from typing import List, Optional
 
-from qgis.PyQt.QtCore import QSettings, Qt
+from qgis.PyQt.QtCore import QEventLoop, QSettings, Qt
 from qgis.PyQt.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox,
     QDoubleSpinBox, QFileDialog, QFormLayout, QGroupBox, QHBoxLayout, QLabel,
@@ -18,12 +18,12 @@ from qgis.PyQt.QtWidgets import (
     QSpinBox, QStackedWidget, QTabWidget, QVBoxLayout, QWidget,
 )
 from qgis.core import (
-    QgsCoordinateReferenceSystem, QgsMapLayerProxyModel, QgsProject,
+    QgsApplication, QgsCoordinateReferenceSystem, QgsMapLayerProxyModel, QgsProject,
     QgsRasterLayer, QgsRectangle,
 )
 from qgis.gui import QgsExtentGroupBox, QgsFileWidget, QgsMapLayerComboBox
 
-from ..core import batch, parallel, pipeline, tile_index
+from ..core import batch, info_cache, parallel, pipeline, tile_index
 
 RASTER_FILTER = ("ラスタ (*.tif *.tiff *.vrt *.jp2 *.img);;すべて (*.*)")
 
@@ -457,10 +457,11 @@ class MainDialog(QDialog):
                 folder, batch.parse_patterns(self.pattern_edit.text()),
                 recursive=self.recursive_check.isChecked(),
                 exclude_dirs=[out_dir] if out_dir else [])
-            infos = []
-            for p in paths:
-                infos.append(batch.raster_info(p))
-                QApplication.processEvents()
+            # 前回から変わっていないファイルは開き直さない。待っている間は
+            # 描画だけ進める（操作を受けると、検索中に次の検索が始まるため）
+            infos = info_cache.InfoCache(info_cache_path()).collect(
+                paths, tick=lambda: QApplication.processEvents(
+                    QEventLoop.ExcludeUserInputEvents))
         finally:
             QApplication.restoreOverrideCursor()
 
@@ -703,6 +704,7 @@ class MainDialog(QDialog):
                            and self.index_check.isChecked()
                            else tile_index.PLACE_NONE),
             "layer_name": layer_name,
+            "info_cache": info_cache_path() if folder else "",
             "bands": self.selected_bands(),
             "out_dir": self.out_dir.text().strip(),
             "basename": basename,
@@ -789,6 +791,12 @@ class MainDialog(QDialog):
             project_path = QgsProject.instance().homePath()
             if project_path:
                 self.out_dir.setText(project_path)
+
+
+def info_cache_path() -> str:
+    """ラスタの情報の保存ファイル（QGIS のユーザープロファイルの中）。"""
+    return os.path.join(QgsApplication.qgisSettingsDirPath(),
+                        "ForestStateClassifier", "raster_info.json")
 
 
 def _select_data(combo: QComboBox, value) -> None:
